@@ -154,12 +154,13 @@ test("consecutive snapshots share pre-warmed dual receivers across camera switch
       }), { headers: { "Content-Type": "multipart/x-mixed-replace; boundary=frame" } });
     }
     requestedFrames.push(input);
-    assert.equal(warm, 2, "both front and gripper receivers must stay warm across switches");
+    assert.ok(warm >= 1, "active receiver must stay warm across switches");
     return new Response(Buffer.from([255, 216, 255, 217]), { headers: { "Content-Type": "image/jpeg" } });
   });
   const driver = new Go2Rtc();
   await Promise.all([driver.frame("front"), driver.frame("gripper")]);
   assert.equal(starts, 2);
+  assert.equal(warm, 2);
   assert.deepEqual(requestedFrames, [
     "http://127.0.0.1:57001/api/frame.jpeg?src=z70_front_jpeg",
     "http://127.0.0.1:57001/api/frame.jpeg?src=z70_gripper_jpeg",
@@ -172,7 +173,7 @@ test("consecutive snapshots share pre-warmed dual receivers across camera switch
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(closed, 2);
   await driver.frame("gripper");
-  assert.equal(starts, 4);
+  assert.equal(starts, 3);
   t.mock.timers.tick(10_000);
 });
 

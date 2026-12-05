@@ -1,11 +1,77 @@
 """Safe interior grid, patrol waypoint dispersion, swept-corridor checks, and session world map."""
 from dataclasses import asdict, dataclass, field
 import math
+import os
+from pathlib import Path
+import re
 import time
 import uuid
 
 import cv2
 import numpy as np
+
+_THUMBNAIL_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+
+
+def thumbnail_dir() -> Path:
+    return Path(os.environ.get('Z70_THUMBNAIL_DIR', str(Path.home() / '.hermes/cache/z70_thumbnails')))
+
+
+def safe_thumbnail_id(raw: str) -> str:
+    cleaned = re.sub(r'[^A-Za-z0-9_-]+', '_', str(raw or '')).strip('_')[:64]
+    return cleaned if _THUMBNAIL_ID_RE.fullmatch(cleaned) else ''
+
+
+def save_object_thumbnail(image, bbox_px, object_id: str, max_dim: int = 320, max_files: int = 128) -> str:
+    """Save a padded JPEG crop for a detected world object and return its thumbnail_id."""
+    tid = safe_thumbnail_id(object_id)
+    if not tid or image is None or not hasattr(image, 'shape') or len(image.shape) < 2:
+        return ''
+    h, w = image.shape[:2]
+    if h <= 0 or w <= 0:
+        return ''
+    crop = image
+    if bbox_px is not None and len(bbox_px) == 4:
+        try:
+            bx, by, bw, bh = [int(round(float(v))) for v in bbox_px]
+            if bw >= 4 and bh >= 4:
+                pad_x = max(12, int(round(bw * 0.35)))
+                pad_y = max(12, int(round(bh * 0.35)))
+                x0, y0 = max(0, bx - pad_x), max(0, by - pad_y)
+                x1, y1 = min(w, bx + bw + pad_x), min(h, by + bh + pad_y)
+                if x1 - x0 >= 8 and y1 - y0 >= 8:
+                    crop = image[y0:y1, x0:x1]
+        except (TypeError, ValueError):
+            crop = image
+    ch, cw = crop.shape[:2]
+    if max(ch, cw) > max_dim:
+        scale = max_dim / float(max(ch, cw))
+        crop = cv2.resize(crop, (max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))),
+                          interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode('.jpg', crop, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    if not ok:
+        return ''
+    root = thumbnail_dir()
+    target = root / f'{tid}.jpg'
+    tmp = root / f'{tid}.{uuid.uuid4().hex[:8]}.tmp'
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        tmp.write_bytes(buf.tobytes())
+        os.replace(tmp, target)
+    except OSError:
+        return ''
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        existing = sorted(root.glob('*.jpg'), key=lambda p: p.stat().st_mtime)
+        for stale in existing[:-max_files]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return tid
 
 
 @dataclass(frozen=True)
@@ -323,6 +389,8 @@ def check_corridor_containment(safe_grid_or_result, start_xy, end_xy, radius_m):
 
 MOBILITY_CLASSES = ('pickupable', 'draggable', 'stationary')
 RELEVANCE_STATES = ('objective', 'completed', 'deferred', 'ignored')
+DECISION_STATES = ('auto', 'pending_review', 'approved_lift', 'approved_tow', 'rejected_obstacle', 'ignored')
+OPERATOR_DECISIONS = ('approved_lift', 'approved_tow', 'rejected_obstacle', 'ignored')
 
 
 def mobility_from_suitability(suitability: int) -> str:
@@ -345,15 +413,27 @@ class WorldObject:
     attempts: int = 0
     detail: str = ''
     updated_at: float = 0.0
+    confidence: float = 1.0
+    suitability: int = 1
+    suitability_reason: str = ''
+    decision: str = 'auto'
+    decision_reason: str = ''
+    thumbnail_id: str = ''
 
     def __post_init__(self):
         if self.mobility not in MOBILITY_CLASSES:
             self.mobility = 'stationary'
         if self.relevance not in RELEVANCE_STATES:
             self.relevance = 'ignored'
+        if self.decision not in DECISION_STATES:
+            self.decision = 'auto'
 
     @property
     def is_obstacle(self) -> bool:
+        if self.decision in ('approved_lift', 'approved_tow'):
+            return False
+        if self.decision in ('rejected_obstacle', 'pending_review'):
+            return True
         return self.mobility == 'stationary' or self.relevance in ('deferred', 'ignored')
 
     def to_dict(self) -> dict:
@@ -409,15 +489,35 @@ class SessionWorldMap:
     def upsert_object(self, x: float, y: float, *, category: str = 'object', mobility: str = 'pickupable',
                       relevance: str = 'objective', width_m: float = 0.08, depth_m: float = 0.08,
                       radius_m: float | None = None, track_id: str = '', detail: str = '',
-                      confirmed: bool = True) -> WorldObject | None:
+                      confirmed: bool = True, confidence: float | None = None,
+                      suitability: int | None = None, suitability_reason: str = '',
+                      decision: str | None = None, decision_reason: str = '',
+                      thumbnail_id: str = '') -> WorldObject | None:
         if not (math.isfinite(x) and math.isfinite(y)):
             return None
         existing = self._resolve(x, y, track_id, radius_m)
         rad = float(radius_m if radius_m is not None else max(0.06, min(0.35, 0.5 * max(width_m, depth_m, 0.12))))
         now = time.time()
         if existing is not None:
+            if thumbnail_id:
+                existing.thumbnail_id = safe_thumbnail_id(thumbnail_id) or existing.thumbnail_id
+            if confidence is not None and math.isfinite(float(confidence)):
+                existing.confidence = float(max(0.0, min(1.0, float(confidence))))
+            if suitability is not None:
+                existing.suitability = int(suitability)
+            if suitability_reason:
+                existing.suitability_reason = str(suitability_reason)
+            # Never let passive re-observations overwrite an explicit operator decision or completed item.
+            if existing.decision in OPERATOR_DECISIONS and decision not in OPERATOR_DECISIONS:
+                if existing.relevance == 'completed':
+                    return existing
+                if relevance != 'completed':
+                    existing.hits += 1
+                    existing.updated_at = now
+                    return existing
             if relevance == 'objective' and existing.relevance in ('completed', 'deferred'):
-                return existing
+                if decision not in OPERATOR_DECISIONS:
+                    return existing
             alpha = 0.35 if relevance == 'objective' else 1.0
             existing.x = float((1.0 - alpha) * existing.x + alpha * x)
             existing.y = float((1.0 - alpha) * existing.y + alpha * y)
@@ -428,6 +528,10 @@ class SessionWorldMap:
                 existing.mobility = mobility
             if relevance in RELEVANCE_STATES:
                 existing.relevance = relevance
+            if decision in DECISION_STATES:
+                existing.decision = decision
+            if decision_reason:
+                existing.decision_reason = str(decision_reason)
             if category and category not in ('object', 'garment'):
                 existing.category = str(category)
             if track_id:
@@ -446,6 +550,12 @@ class SessionWorldMap:
             relevance=relevance if relevance in RELEVANCE_STATES else 'ignored',
             x=float(x), y=float(y), radius_m=rad, width_m=float(width_m), depth_m=float(depth_m),
             track_id=str(track_id), hits=1, attempts=0, detail=str(detail), updated_at=now,
+            confidence=float(max(0.0, min(1.0, float(confidence)))) if confidence is not None and math.isfinite(float(confidence)) else 1.0,
+            suitability=int(suitability) if suitability is not None else (1 if mobility == 'pickupable' else 2 if mobility == 'draggable' else 3),
+            suitability_reason=str(suitability_reason),
+            decision=decision if decision in DECISION_STATES else 'auto',
+            decision_reason=str(decision_reason),
+            thumbnail_id=safe_thumbnail_id(thumbnail_id),
         )
         self.entries[ident] = entry
         return entry
@@ -453,20 +563,50 @@ class SessionWorldMap:
     def observe_garment(self, x: float, y: float, *, category: str = 'garment', width_m: float = 0.08,
                         depth_m: float = 0.08, transport_suitability: int = 1, suitability_reason: str = '',
                         track_id: str = '', confirmed: bool = True,
-                        drop_xy: tuple[float, float] | None = None) -> WorldObject | None:
+                        drop_xy: tuple[float, float] | None = None,
+                        confidence: float = 1.0, thumbnail_id: str = '') -> WorldObject | None:
         if drop_xy is not None and math.hypot(x - drop_xy[0], y - drop_xy[1]) <= 0.45:
             if any(e.relevance == 'completed' for e in self.entries.values()):
                 return None
         if suitability_reason == 'NON_OBJECTIVE_IGNORED':
             return None
-        mob = mobility_from_suitability(int(transport_suitability))
-        rel = 'objective' if mob in ('pickupable', 'draggable') else 'deferred'
+        suit = int(transport_suitability)
+        mob = mobility_from_suitability(suit)
+        conf = float(confidence) if math.isfinite(float(confidence)) else 1.0
+        extent = max(float(width_m), float(depth_m))
+        decision = 'auto'
+        decision_reason = ''
+        if suitability_reason == 'NON_OBJECTIVE_OBSTACLE':
+            rel = 'deferred'
+            decision = 'rejected_obstacle'
+            decision_reason = 'NON_OBJECTIVE_OBSTACLE'
+        elif suit == 0:
+            rel = 'deferred'
+            decision = 'pending_review'
+            decision_reason = str(suitability_reason or 'SUITABILITY_UNKNOWN')
+        elif suit in (1, 2) and 0.0 < conf < 0.55:
+            rel = 'deferred'
+            decision = 'pending_review'
+            decision_reason = 'LOW_CONFIDENCE'
+        elif suit == 1 and extent > 0.16 and str(category).lower() not in ('sock', 'underwear', 'washcloth', 'glove', 'handkerchief'):
+            rel = 'deferred'
+            decision = 'pending_review'
+            decision_reason = 'BORDERLINE_SIZE'
+        elif suit in (1, 2):
+            rel = 'objective'
+        else:
+            rel = 'deferred'
+            decision = 'pending_review'
+            decision_reason = str(suitability_reason or 'UNSUPPORTED')
         return self.upsert_object(x, y, category=category, mobility=mob, relevance=rel,
                                   width_m=width_m, depth_m=depth_m, track_id=track_id,
-                                  detail=str(suitability_reason), confirmed=confirmed)
+                                  detail=str(suitability_reason), confirmed=confirmed,
+                                  confidence=conf, suitability=suit, suitability_reason=str(suitability_reason),
+                                  decision=decision, decision_reason=decision_reason, thumbnail_id=thumbnail_id)
 
     def ingest_observations(self, batch, pose: tuple[float, float, float] | None, *,
-                            drop_xy: tuple[float, float] | None = None) -> list[WorldObject]:
+                            drop_xy: tuple[float, float] | None = None,
+                            image=None) -> list[WorldObject]:
         if batch is None or pose is None or len(pose) < 3 or not all(math.isfinite(v) for v in pose[:3]):
             return []
         c, s = math.cos(pose[2]), math.sin(pose[2])
@@ -481,6 +621,9 @@ class SessionWorldMap:
             p = g.floor_contact_m
             mx, my = float(pose[0] + c * p.x - s * p.y), float(pose[1] + s * p.x + c * p.y)
             tid = bytes(g.track_id.uuid).hex() if hasattr(g, 'track_id') and hasattr(g.track_id, 'uuid') else ''
+            thumb = ''
+            if image is not None:
+                thumb = save_object_thumbnail(image, getattr(g, 'bbox_px', None), tid or f'obj_{round(mx*100)}_{round(my*100)}')
             entry = self.observe_garment(
                 mx, my, category=getattr(g, 'category', 'garment'),
                 width_m=float(getattr(g, 'footprint_width_m', 0.08)),
@@ -488,10 +631,48 @@ class SessionWorldMap:
                 transport_suitability=suitability,
                 suitability_reason=str(getattr(g, 'suitability_reason', '')),
                 track_id=tid, confirmed=True, drop_xy=drop_xy,
+                confidence=float(getattr(g, 'confidence', 1.0)),
+                thumbnail_id=thumb,
             )
             if entry is not None:
                 updated.append(entry)
         return updated
+
+    def apply_decision(self, *, ident: str = '', x: float | None = None, y: float | None = None,
+                       decision: str = 'pending_review', reason: str = '',
+                       thumbnail_id: str = '') -> WorldObject | None:
+        if decision not in DECISION_STATES:
+            return None
+        entry = self.entries.get(str(ident)) if ident else None
+        if entry is None and ident:
+            entry = next((e for e in self.entries.values() if e.track_id == str(ident)), None)
+        if entry is None and x is not None and y is not None and math.isfinite(float(x)) and math.isfinite(float(y)):
+            entry = self._find_near(float(x), float(y))
+        if entry is None:
+            return None
+        entry.decision = decision
+        if reason:
+            entry.decision_reason = str(reason)
+            entry.detail = str(reason)
+        if thumbnail_id:
+            entry.thumbnail_id = safe_thumbnail_id(thumbnail_id) or entry.thumbnail_id
+        if decision == 'approved_lift':
+            entry.mobility = 'pickupable'
+            entry.relevance = 'objective'
+            entry.attempts = 0
+        elif decision == 'approved_tow':
+            entry.mobility = 'draggable'
+            entry.relevance = 'objective'
+            entry.attempts = 0
+        elif decision == 'rejected_obstacle':
+            entry.mobility = 'stationary'
+            entry.relevance = 'deferred'
+        elif decision == 'ignored':
+            entry.relevance = 'ignored'
+        elif decision == 'pending_review':
+            entry.relevance = 'deferred'
+        entry.updated_at = time.time()
+        return entry
 
     def mark_obstacle(self, x: float, y: float, *, radius_m: float = 0.12, category: str = 'obstacle',
                       mobility: str = 'stationary', relevance: str = 'deferred', detail: str = 'OBSTACLE',
@@ -514,14 +695,22 @@ class SessionWorldMap:
         assert entry is not None
         return entry
 
-    def mark_attempt_failed(self, x: float, y: float, *, track_id: str = '', detail: str = 'FAILED') -> WorldObject | None:
+    def mark_attempt_failed(self, x: float, y: float, *, track_id: str = '', detail: str = 'FAILED',
+                            thumbnail_id: str = '') -> WorldObject | None:
         entry = self._resolve(x, y, track_id)
         if entry is None:
             return None
         entry.attempts += 1
         entry.detail = str(detail)
         entry.updated_at = time.time()
-        entry.relevance = 'deferred' if entry.attempts >= self.max_attempts else 'objective'
+        if thumbnail_id:
+            entry.thumbnail_id = safe_thumbnail_id(thumbnail_id) or entry.thumbnail_id
+        if str(detail) in ('GRASP_MISS', 'GARMENT_SLIPPED_DURING_TRANSPORT'):
+            entry.decision = 'pending_review'
+            entry.decision_reason = 'LIFT_FAILED_HEAVY'
+            entry.relevance = 'deferred'
+        else:
+            entry.relevance = 'deferred' if entry.attempts >= self.max_attempts else 'objective'
         return entry
 
     def apply_event(self, payload: dict) -> bool:
@@ -530,6 +719,19 @@ class SessionWorldMap:
         action = payload.get('action')
         if action == 'clear':
             self.clear(); return True
+        if action in ('decide', 'review'):
+            decision = str(payload.get('decision') or ('pending_review' if action == 'review' else ''))
+            if decision not in DECISION_STATES:
+                return False
+            ident = str(payload.get('id') or payload.get('track_id') or '')
+            x = float(payload['x']) if payload.get('x') is not None else None
+            y = float(payload['y']) if payload.get('y') is not None else None
+            entry = self.apply_decision(
+                ident=ident, x=x, y=y, decision=decision,
+                reason=str(payload.get('reason') or payload.get('detail') or ''),
+                thumbnail_id=str(payload.get('thumbnail_id', '')),
+            )
+            return entry is not None
         if action in ('upsert', 'objective'):
             mob = str(payload.get('mobility') or (
                 mobility_from_suitability(int(payload['transport_suitability']))
@@ -541,6 +743,12 @@ class SessionWorldMap:
                 width_m=float(payload.get('width_m', 0.08)), depth_m=float(payload.get('depth_m', 0.08)),
                 radius_m=float(payload['radius_m']) if 'radius_m' in payload and payload['radius_m'] is not None else None,
                 track_id=str(payload.get('track_id', '')), detail=str(payload.get('detail', '')), confirmed=True,
+                confidence=float(payload['confidence']) if payload.get('confidence') is not None else None,
+                suitability=int(payload['transport_suitability']) if payload.get('transport_suitability') is not None else None,
+                suitability_reason=str(payload.get('suitability_reason', '')),
+                decision=str(payload['decision']) if payload.get('decision') is not None else None,
+                decision_reason=str(payload.get('decision_reason', '')),
+                thumbnail_id=str(payload.get('thumbnail_id', '')),
             )
             return True
         if action == 'obstacle':
@@ -560,7 +768,8 @@ class SessionWorldMap:
             return True
         if action == 'failed':
             self.mark_attempt_failed(float(payload['x']), float(payload['y']),
-                                     track_id=str(payload.get('track_id', '')), detail=str(payload.get('detail', 'FAILED')))
+                                     track_id=str(payload.get('track_id', '')), detail=str(payload.get('detail', 'FAILED')),
+                                     thumbnail_id=str(payload.get('thumbnail_id', '')))
             return True
         return False
 
@@ -577,7 +786,16 @@ class SessionWorldMap:
     def pending_objectives(self, pose_xy: tuple[float, float] | None = None, *,
                            allowed_mobility: tuple[str, ...] = ('pickupable', 'draggable')) -> list[WorldObject]:
         items = [e for e in self.entries.values()
-                 if e.relevance == 'objective' and e.mobility in allowed_mobility and e.attempts < self.max_attempts]
+                 if e.relevance == 'objective'
+                 and e.decision in ('auto', 'approved_lift', 'approved_tow')
+                 and (e.mobility in allowed_mobility or e.decision in ('approved_lift', 'approved_tow'))
+                 and e.attempts < self.max_attempts]
+        items.sort(key=(lambda e: (math.hypot(e.x - pose_xy[0], e.y - pose_xy[1]), e.id)) if pose_xy is not None else (lambda e: e.id))
+        return items
+
+    def pending_reviews(self, pose_xy: tuple[float, float] | None = None) -> list[WorldObject]:
+        items = [e for e in self.entries.values()
+                 if e.decision == 'pending_review' and e.relevance != 'completed']
         items.sort(key=(lambda e: (math.hypot(e.x - pose_xy[0], e.y - pose_xy[1]), e.id)) if pose_xy is not None else (lambda e: e.id))
         return items
 
@@ -625,6 +843,7 @@ class SessionWorldMap:
         return dict(
             session_bound=self.session_key is not None,
             objectives=[e.to_dict() for e in self.pending_objectives(pose_xy)],
+            pending_review=[e.to_dict() for e in self.pending_reviews(pose_xy)],
             obstacles=[e.to_dict() for e in self.obstacle_entries(include_completed=False)],
             completed=[e.to_dict() for e in self.entries.values() if e.relevance == 'completed'],
             by_mobility={mob: [e.to_dict() for e in self.entries.values() if e.mobility == mob] for mob in MOBILITY_CLASSES},

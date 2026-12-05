@@ -201,3 +201,62 @@ export const cancelTask = (id: string) => json<{ id: string; cancel_requested: b
 export const stopRobot = () => json("/api/ros/stop", { body: { scope: 3 }, action: true, timeout: 18000 });
 export type ControlSession = { enabled: boolean; streams_released: boolean; cessation_observed: boolean; outcomes: { dispatch: number; response: number; error_code: string }[] };
 export const setControlSession = (enabled: boolean) => json<ControlSession>("/api/ros/control/session", { body: { enabled }, action: true, timeout: 38000 });
+
+export type ObjectDecision = "auto" | "pending_review" | "approved_lift" | "approved_tow" | "rejected_obstacle" | "ignored";
+
+export interface WorldObject {
+  id: string;
+  category: string;
+  mobility: "pickupable" | "draggable" | "stationary";
+  relevance: "objective" | "completed" | "deferred" | "ignored";
+  x: number;
+  y: number;
+  radius_m: number;
+  width_m: number;
+  depth_m: number;
+  track_id: string;
+  hits: number;
+  attempts: number;
+  detail: string;
+  updated_at: number;
+  confidence?: number;
+  suitability?: number;
+  suitability_reason?: string;
+  decision?: ObjectDecision;
+  decision_reason?: string;
+  thumbnail_id?: string;
+  is_obstacle?: boolean;
+}
+
+export interface OpsAction {
+  index?: number;
+  op: string;
+  label: string;
+  stage?: string;
+  target_id?: string;
+  target_xy?: [number, number] | null;
+  segment_id?: number;
+  mobility?: string;
+  decision?: string;
+  status?: string;
+  started_at?: number;
+}
+
+export interface OpsPlan {
+  active_task_id: string;
+  mode: "idle" | "running" | "paused" | "waiting_review";
+  drop_zone: { x: number; y: number } | null;
+  current_action: OpsAction | null;
+  upcoming_actions: OpsAction[];
+  planned_path_m: [number, number][];
+  pending_review_ids: string[];
+  updated_at: number;
+}
+
+export const readOpsPlan = (signal?: AbortSignal) => json<OpsPlan>("/api/ros/ops/plan", { signal });
+export const updateWorld = (payload: Record<string, unknown>) =>
+  json<{ ok: boolean; action: string }>("/api/ros/world/update", { body: payload, action: true, timeout: 5000 });
+export const sendOpsControl = (payload: Record<string, unknown>) =>
+  json<{ ok: boolean; action: string }>("/api/ros/ops/control", { body: payload, action: true, timeout: 5000 });
+export const thumbnailUrl = (id: string): string =>
+  /^[A-Za-z0-9_-]{1,64}$/.test(id) ? `/api/ros/world/thumbnail/${id}` : "";

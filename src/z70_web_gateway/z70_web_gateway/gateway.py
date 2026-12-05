@@ -28,6 +28,7 @@ from z70_interfaces.msg import RobotState, CameraState, ArmEstimate, Calibration
 from z70_interfaces.srv import RawRpc, Stop, SelectCamera, SetArmAnchor, SetControlSession
 from z70_driver.commands import LATCHED
 from z70_manipulation.goals import ALL_GOALS, GOAL_CONTEXT_PRIMITIVES, simulate_goal
+from z70_mapping.boundary import DECISION_STATES, safe_thumbnail_id, thumbnail_dir
 from std_msgs.msg import Bool, String
 
 ACTIONS = {name: (spec.action_cls, spec.topic) for name, spec in ALL_GOALS.items()}
@@ -48,6 +49,7 @@ TOPICS = (
     ('dynamic_obstacles', OccupancyGrid, '/z70/map/dynamic_obstacles'),
     ('world_objects', String, '/z70/world/objects'),
     ('spatial_context', String, '/z70/map/spatial_context'),
+    ('ops_plan', String, '/z70/ops/plan'),
     ('objects', String, '/z70/objects/json'),
     ('garments', GarmentObservations, '/z70/garments/observations'),
 )
@@ -100,6 +102,8 @@ class Gateway(Node):
         self.group = ReentrantCallbackGroup()
         self.actions = {k: ActionClient(self, cls, path, callback_group=self.group) for k, (cls, path) in ACTIONS.items()}
         self.ros_clients = {k: self.create_client(cls, path, callback_group=self.group) for k, cls, path in SERVICES}
+        self.pub_world_update = self.create_publisher(String, '/z70/world/update', 10)
+        self.pub_ops_control = self.create_publisher(String, '/z70/ops/control', 10)
         self.subscriptions_owned = [
             self.create_subscription(cls, topic, partial(self.sample, key), LATCHED, callback_group=self.group)
             for key, cls, topic in TOPICS
@@ -340,6 +344,53 @@ class Gateway(Node):
                         except (ValueError, TypeError):
                             pass
                 return 200, res, {}
+        if method == 'GET' and path == '/api/ros/ops/plan':
+            with self.lock:
+                raw_plan = self.samples.get('ops_plan', {}).get('data')
+            if isinstance(raw_plan, str):
+                try:
+                    parsed = json.loads(raw_plan)
+                    if isinstance(parsed, dict):
+                        return 200, parsed, {}
+                except (ValueError, TypeError):
+                    pass
+            return 200, {
+                'active_task_id': '',
+                'mode': 'idle',
+                'drop_zone': None,
+                'current_action': None,
+                'upcoming_actions': [],
+                'planned_path_m': [],
+                'pending_review_ids': [],
+                'updated_at': 0.0,
+            }, {}
+        thumb_match = re.fullmatch(r'/api/ros/world/thumbnail/([A-Za-z0-9_-]{1,64})', path)
+        if thumb_match:
+            if method != 'GET': raise ApiError(405, 'METHOD_NOT_ALLOWED')
+            tid = safe_thumbnail_id(thumb_match.group(1))
+            if not tid: raise ApiError(400, 'INVALID_INPUT')
+            p = thumbnail_dir() / f'{tid}.jpg'
+            try:
+                fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+            except OSError:
+                raise ApiError(404, 'THUMBNAIL_NOT_FOUND') from None
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
+                    raise ApiError(404, 'THUMBNAIL_NOT_FOUND')
+                with os.fdopen(fd, 'rb') as fh:
+                    fd = -1
+                    raw = fh.read(2 * 1024 * 1024 + 1)
+            except ApiError:
+                raise
+            except OSError:
+                raise ApiError(404, 'THUMBNAIL_NOT_FOUND') from None
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            if len(raw) > 2 * 1024 * 1024 or not raw.startswith(b'\xff\xd8') or not raw.endswith(b'\xff\xd9'):
+                raise ApiError(404, 'THUMBNAIL_NOT_FOUND')
+            return 200, raw, {}
         if method == 'GET' and path == '/api/ros/goals':
             return 200, {
                 'goals': [spec.describe() for spec in ALL_GOALS.values()],
@@ -358,6 +409,28 @@ class Gateway(Node):
             if method == 'POST' and cancel:
                 checked(body, ()); return 200, self.cancel(ident), {}
         if method != 'POST': raise ApiError(405, 'METHOD_NOT_ALLOWED')
+        if path == '/api/ros/world/update':
+            allowed = ('action', 'id', 'track_id', 'decision', 'reason', 'detail', 'x', 'y', 'radius_m', 'category', 'mobility', 'relevance', 'width_m', 'depth_m', 'confidence', 'transport_suitability', 'suitability_reason', 'decision_reason', 'thumbnail_id')
+            checked(body, allowed, ('action',))
+            action = body.get('action')
+            if action not in ('decide', 'review', 'upsert', 'objective', 'obstacle', 'completed', 'delivered', 'failed', 'clear'):
+                raise ApiError(400, 'INVALID_INPUT')
+            if action == 'decide' and body.get('decision') not in DECISION_STATES:
+                raise ApiError(400, 'INVALID_INPUT')
+            self.pub_world_update.publish(String(data=json.dumps(body, allow_nan=False)))
+            return 200, {'ok': True, 'action': action}, {}
+        if path == '/api/ros/ops/control':
+            checked(body, ('action', 'id', 'track_id', 'x_m', 'y_m'), ('action',))
+            action = body.get('action')
+            if action not in ('pause', 'resume', 'skip_current', 'prioritize_object', 'set_drop_zone'):
+                raise ApiError(400, 'INVALID_INPUT')
+            if action == 'prioritize_object' and not (isinstance(body.get('id') or body.get('track_id'), str) and str(body.get('id') or body.get('track_id')).strip()):
+                raise ApiError(400, 'INVALID_INPUT')
+            if action == 'set_drop_zone':
+                if type(body.get('x_m')) not in (int, float) or type(body.get('y_m')) not in (int, float):
+                    raise ApiError(400, 'INVALID_INPUT')
+            self.pub_ops_control.publish(String(data=json.dumps(body, allow_nan=False)))
+            return 200, {'ok': True, 'action': action}, {}
         if path == '/api/ros/frame':
             image, headers = self.frame(body); return 200, image, headers
         if path == '/api/ros/control/session':

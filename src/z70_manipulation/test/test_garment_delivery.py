@@ -740,6 +740,13 @@ def test_deliver_garment_deferred_world_event_transforms_point_in_map_frame(monk
     assert action2 == 'failed' and payload2['x'] == pytest.approx(1.5) and payload2['y'] == pytest.approx(2.25)
     assert payload2['track_id'] == bytes(range(16)).hex() and payload2['detail'] == 'GRASP_MISS'
 
+    for skip_code in ('OPERATOR_REJECTED', 'PENDING_OPERATOR_REVIEW'):
+        events.clear()
+        FakeDeliverer.execute = lambda self, req, code=skip_code: {'delivered': False, 'status_code': code, 'track_id': self.track.track_id}
+        res_skip = ctx.deliver_garment(category='sock', drop_x_m=3.0, drop_y_m=4.0, dry_run=False)
+        assert res_skip['status_code'] == skip_code
+        assert events == []
+
     from z70_mapping.boundary import SessionWorldMap
     from z70_manipulation.garment_delivery import graspable_garments
     wm = SessionWorldMap()
@@ -750,4 +757,33 @@ def test_deliver_garment_deferred_world_event_transforms_point_in_map_frame(monk
     g2 = NS(track_id=NS(uuid=bytes.fromhex('02' * 16)), **flags)
     assert [bytes(g.track_id.uuid).hex() for g in graspable_garments([g1, g2], world=wm)] == ['02' * 16]
     assert [bytes(g.track_id.uuid).hex() for g in graspable_garments([g1, g2], key='01' * 16, world=wm)] == ['01' * 16]
+
+
+def test_ops_controller_and_operator_towing_policy():
+    from z70_manipulation.garment_delivery import OpsController, transport_policy
+    from z70_mapping.boundary import WorldObject
+
+    ctrl = OpsController()
+    assert not ctrl.paused
+    assert ctrl.apply({'action': 'pause'})['paused'] is True
+    assert ctrl.paused is True
+    assert ctrl.apply({'action': 'resume'})['paused'] is False
+    assert ctrl.apply({'action': 'skip_current'})['ok'] is True
+    assert ctrl.consume_skip() is True
+    assert ctrl.consume_skip() is False
+    assert ctrl.apply({'action': 'prioritize_object', 'id': 'obj-1'})['ok'] is True
+    assert ctrl.prioritized_id == 'obj-1'
+    assert ctrl.apply({'action': 'set_drop_zone', 'x_m': 1.5, 'y_m': -0.5})['ok'] is True
+    assert ctrl.drop_zone == (1.5, -0.5)
+    assert ctrl.apply({'action': 'unknown'})['ok'] is False
+
+    heavy_garment = NS(category='hoodie', transport_suitability=2)
+    assert transport_policy(heavy_garment, False) == 'UNSUPPORTED_GARMENT_SKIP'
+    approved_tow = WorldObject(id='h1', category='hoodie', mobility='draggable', relevance='objective', x=1., y=1., decision='approved_tow')
+    assert transport_policy(heavy_garment, False, world_entry=approved_tow) is None
+    pending = WorldObject(id='h1', category='hoodie', mobility='draggable', relevance='deferred', x=1., y=1., decision='pending_review')
+    assert transport_policy(heavy_garment, True, world_entry=pending) == 'PENDING_OPERATOR_REVIEW'
+    rejected = WorldObject(id='h1', category='hoodie', mobility='stationary', relevance='deferred', x=1., y=1., decision='rejected_obstacle')
+    assert transport_policy(heavy_garment, True, world_entry=rejected) == 'OPERATOR_REJECTED'
+
 

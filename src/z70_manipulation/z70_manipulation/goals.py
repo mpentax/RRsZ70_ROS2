@@ -1157,22 +1157,29 @@ class GoalContext:
                     self.observations.record_world_event(
                         'upsert', x=float(ox), y=float(oy),
                         radius_m=0.14, category=str(runner.track.category), mobility=mob, relevance='deferred', detail=res['status_code'], track_id=tid,
+                        decision='pending_review', decision_reason=res['status_code'],
                     )
-                else:
+                elif res.get('status_code') not in ('OPERATOR_REJECTED', 'PENDING_OPERATOR_REVIEW'):
                     self.observations.record_world_event(
                         'failed', x=float(ox), y=float(oy),
                         track_id=tid, detail=str(res.get('status_code', 'FAILED')),
+                        thumbnail_id=getattr(runner, 'last_thumbnail_id', ''),
                     )
         return res
 
     def patrol_collect(self, drop_x_m: float = 0., drop_y_m: float = 0., max_duration_s: float = 600.,
                        max_items: int = 5, allow_towing: bool = False, dry_run: bool = False) -> dict:
         self._rec('patrol_collect', drop_x_m=float(drop_x_m), drop_y_m=float(drop_y_m), max_items=int(max_items), dry_run=bool(dry_run))
+        gid = getattr(getattr(self.handle, 'goal_id', None), 'uuid', None)
+        task_id = bytes(gid).hex() if gid is not None else ''
         runner = PatrolCollector(
             self.observations, self.executor, PatrolLedger(self.server.patrol_directory),
             boundary_config=self.server.navigation_config,
             towing_config=getattr(self.server, 'towing_config', None),
             feedback=self.feedback,
+            ops_plan=getattr(self.server, 'publish_ops_plan', lambda _: None),
+            ops_control=getattr(self.server, 'ops_control', None),
+            task_id=task_id,
         )
         return self._run_with_feedback(runner, SimpleNamespace(
             drop_x_m=float(drop_x_m), drop_y_m=float(drop_y_m), max_duration_s=float(max_duration_s),

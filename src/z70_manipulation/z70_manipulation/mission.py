@@ -547,10 +547,49 @@ def run_mission(ctx: Any, req: Any) -> tuple[bool, RunMission.Result]:
     detail = ''
 
     try:
+        pub_plan = getattr(server, 'publish_ops_plan', None)
+        gid = getattr(getattr(getattr(ctx, 'handle', None), 'goal_id', None), 'uuid', None)
+        mission_task_id = bytes(gid).hex() if gid is not None else ''
         for idx, step in enumerate(steps):
             op = step['op']
             active_step[0] = idx
             active_step[1] = op
+            if callable(pub_plan):
+                def _step_label(s):
+                    if s['op'] == 'navigate_room':
+                        return f'Navigate to {s["room"]}'
+                    if s['op'] == 'navigate':
+                        return f'Navigate to ({s["target_x_m"]:.2f}, {s["target_y_m"]:.2f})'
+                    if s['op'] == 'observe':
+                        return f'Observe ({s.get("color") or "all"})'
+                    if s['op'] == 'pick':
+                        return f'Pick {s["color"]}'
+                    return s['op']
+                pub_plan({
+                    'active_task_id': mission_task_id,
+                    'mode': 'running',
+                    'drop_zone': None,
+                    'current_action': {
+                        'index': idx,
+                        'op': op,
+                        'label': _step_label(step),
+                        'stage': 'RUNNING',
+                        'target_xy': [step['target_x_m'], step['target_y_m']] if op == 'navigate' else None,
+                        'started_at': time.time(),
+                    },
+                    'upcoming_actions': [
+                        {
+                            'index': j,
+                            'op': s['op'],
+                            'label': _step_label(s),
+                            'target_xy': [s['target_x_m'], s['target_y_m']] if s['op'] == 'navigate' else None,
+                        }
+                        for j, s in enumerate(steps[idx + 1:], start=idx + 1)
+                    ],
+                    'planned_path_m': [],
+                    'pending_review_ids': [],
+                    'updated_at': time.time(),
+                })
 
             interrupt = _classify_interrupt(ctx, deadline, clock)
             if interrupt is not None:

@@ -755,3 +755,62 @@ def test_dynamic_obstacle_layer_subtracts_cells_and_publishes_world_markers(mapp
     assert world_json['obstacles'][0]['category'] == 'blanket'
     assert world_json['obstacles'][0]['mobility'] == 'draggable'
     assert world_json['obstacles'][0]['relevance'] == 'deferred'
+
+
+def test_world_triage_decisions_and_thumbnail_capture(tmp_path, monkeypatch):
+    from z70_mapping.boundary import save_object_thumbnail
+    monkeypatch.setenv('Z70_THUMBNAIL_DIR', str(tmp_path))
+    img = np.full((120, 160, 3), 180, dtype=np.uint8)
+    tid = save_object_thumbnail(img, [20, 30, 40, 40], 'item_heavy_01')
+    assert tid == 'item_heavy_01'
+    assert (tmp_path / 'item_heavy_01.jpg').is_file()
+
+    world = SessionWorldMap()
+    world.bind_session('triage-s1', 0, (0., 0.), 60, 60, .05)
+    uncertain = world.observe_garment(1.0, 1.0, category='hoodie', width_m=0.22, depth_m=0.20,
+                                      transport_suitability=1, confidence=0.42, track_id='item_heavy_01',
+                                      thumbnail_id=tid)
+    assert uncertain is not None
+    assert uncertain.decision == 'pending_review'
+    assert uncertain.decision_reason == 'LOW_CONFIDENCE'
+    assert uncertain.is_obstacle is True
+    assert len(world.pending_reviews()) == 1
+    assert len(world.pending_objectives()) == 0
+
+    # Approve as tow -> becomes passable objective and survives passive re-observation.
+    assert world.apply_event({'action': 'decide', 'id': 'item_heavy_01', 'decision': 'approved_tow', 'reason': 'OPERATOR_TOW'})
+    assert uncertain.decision == 'approved_tow'
+    assert uncertain.mobility == 'draggable'
+    assert uncertain.is_obstacle is False
+    assert world.pending_objectives(allowed_mobility=('pickupable',)) == [uncertain]
+
+    # Passive re-observation with low confidence must not overwrite operator approval.
+    world.observe_garment(1.01, 1.01, category='hoodie', transport_suitability=1, confidence=0.35, track_id='item_heavy_01')
+    assert uncertain.decision == 'approved_tow'
+
+    # Rejecting as obstacle moves it back into obstacle costmap.
+    assert world.apply_event({'action': 'decide', 'id': 'item_heavy_01', 'decision': 'rejected_obstacle', 'reason': 'TOO_HEAVY'})
+    assert uncertain.is_obstacle is True
+    assert world.obstacle_mask().any()
+    assert not world.pending_objectives()
+
+    # Heavy lift failure on a fresh item escalates to pending_review.
+    light = world.observe_garment(1.6, 1.0, category='sock', transport_suitability=1, confidence=0.9, track_id='sock_01')
+    assert light is not None and light.decision == 'auto'
+    world.apply_event({'action': 'failed', 'x': 1.6, 'y': 1.0, 'track_id': 'sock_01', 'detail': 'GRASP_MISS', 'thumbnail_id': tid})
+    assert light.decision == 'pending_review' and light.decision_reason == 'LIFT_FAILED_HEAVY'
+    assert light.thumbnail_id == tid
+
+    # Operator-approved item must transition to completed when delivered.
+    assert world.apply_event({'action': 'decide', 'id': 'sock_01', 'decision': 'approved_lift', 'reason': 'OPERATOR_OK'})
+    assert world.pending_objectives() == [light]
+    assert world.apply_event({'action': 'completed', 'x': 1.6, 'y': 1.0, 'track_id': 'sock_01', 'detail': 'DELIVERED'})
+    assert light.relevance == 'completed'
+    assert world.pending_objectives() == []
+
+    # Thumbnail I/O errors degrade gracefully without raising.
+    bad_root = tmp_path / 'not_a_dir'
+    bad_root.write_text('file')
+    monkeypatch.setenv('Z70_THUMBNAIL_DIR', str(bad_root))
+    assert save_object_thumbnail(img, [20, 30, 40, 40], 'item_io_fail') == ''
+

@@ -457,3 +457,119 @@ test("expired first-run setup clears secret inputs and offers setup again withou
   assert.equal(element.querySelector("input[type=email]"), null);
   assert.ok(button("Start local setup"));
 });
+
+test("operations platform renders uncertain map objects, dispatches Go/No-Go decisions and pauses/skips live plan", async t => {
+  const { element, root, button } = dom(t);
+  const worldUpdates: Record<string, unknown>[] = [];
+  const opsControls: Record<string, unknown>[] = [];
+  t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+    if (path === "/api/ros/world/update" && init?.method === "POST") {
+      worldUpdates.push(JSON.parse(init.body as string));
+      return Response.json({ ok: true, action: "decide" });
+    }
+    if (path === "/api/ros/ops/control" && init?.method === "POST") {
+      opsControls.push(JSON.parse(init.body as string));
+      return Response.json({ ok: true, action: "pause" });
+    }
+    if (path === "/api/ros/map") {
+      return Response.json({
+        map: { info: { width: 10, height: 10, resolution: 0.05, origin: { position: { x: 0, y: 0 } } }, data: Array(100).fill(0) },
+        world_objects: {
+          entries: [{
+            id: "hoodie-heavy-1", category: "hoodie", mobility: "draggable", relevance: "deferred",
+            x: 0.25, y: 0.25, radius_m: 0.14, width_m: 0.28, depth_m: 0.24, track_id: "hoodie-heavy-1",
+            hits: 3, attempts: 1, detail: "LIFT_FAILED_HEAVY", updated_at: 1,
+            confidence: 0.48, suitability: 2, decision: "pending_review", decision_reason: "LIFT_FAILED_HEAVY",
+            thumbnail_id: "hoodie_crop_1", is_obstacle: true,
+          }],
+        },
+        spatial_context: { robot_pose_map: { x: 0.1, y: 0.1, yaw: 0 }, rooms: [] },
+      });
+    }
+    if (path === "/api/ros/ops/plan") {
+      return Response.json({
+        active_task_id: "b9e0e188-122b-449d-966b-f97b2bb63981",
+        mode: "running",
+        drop_zone: { x: 0.4, y: 0.4 },
+        current_action: { op: "patrol_waypoint", label: "Navigate to room S1", stage: "UNLOADED_TRANSIT", target_xy: [0.3, 0.3] },
+        upcoming_actions: [{ op: "deliver_garment", label: "Deliver sock (pickupable)", target_id: "sock-1", target_xy: [0.2, 0.2] }],
+        planned_path_m: [[0.1, 0.1], [0.3, 0.3]],
+        pending_review_ids: ["hoodie-heavy-1"],
+        updated_at: 1,
+      });
+    }
+    if (path === "/api/ros/tasks") return Response.json({ tasks: [] });
+    if (path === "/api/setup") return Response.json({ device: null, accountConfigured: true, pinConfigured: true });
+    return Response.json({ available: true, session_enabled: true, state: { connected: true, battery_known: true, battery_fraction: 0.88, evidence: { valid: true, stale: false } }, camera: null, arm: null, calibration: null });
+  });
+  await act(async () => root.render(createElement(App, { session: Promise.resolve({ authenticated: true }) })));
+  await flush();
+  assert.match(element.textContent!, /1 uncertain object needs your Go \/ No-Go decision/);
+  assert.match(element.textContent!, /LIFT_FAILED_HEAVY/);
+  assert.match(element.textContent!, /Navigate to room S1/);
+  assert.match(element.textContent!, /Deliver sock \(pickupable\)/);
+  assert.ok(element.querySelector('img[src="/api/ros/world/thumbnail/hoodie_crop_1"]'));
+
+  await act(async () => button("Go · Tow")!.click()); await flush();
+  await act(async () => button("No-Go · Obstacle")!.click()); await flush();
+  assert.equal(worldUpdates[0]?.decision, "approved_tow");
+  assert.equal(worldUpdates[1]?.decision, "rejected_obstacle");
+
+  await act(async () => button("Pause")!.click()); await flush();
+  await act(async () => button("Skip Step")!.click()); await flush();
+  assert.deepEqual(opsControls.map(c => c.action), ["pause", "skip_current"]);
+});
+
+test("tank controls mode dispatches WASD drive, arrow arm IK, space pinch toggle, and Q+E autonomous toggle", async t => {
+  const { window, root, button } = dom(t);
+  const rpcs: Array<{ method: string; params: unknown }> = [];
+  const tasks: Array<Record<string, unknown>> = [];
+  const camSelects: Array<Record<string, unknown>> = [];
+  t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+    if (path === "/api/ros/camera/select" && init?.method === "POST") {
+      camSelects.push(JSON.parse(init.body as string));
+      return Response.json({ selected_camera: 2 });
+    }
+    if (path === "/api/ros/rpc" && init?.method === "POST") {
+      rpcs.push(JSON.parse(init.body as string));
+      return Response.json({ outcome: { dispatch: 1, response: 1, error_code: "NONE" }, result_json: "[\"ok\"]" });
+    }
+    if (path === "/api/ros/tasks" && init?.method === "POST") {
+      tasks.push(JSON.parse(init.body as string));
+      return Response.json({ id: "b9e0e188-122b-449d-966b-f97b2bb63981", kind: "patrol_collect", status: "accepted", phase: 1, feedback: null, result: null });
+    }
+    if (path === "/api/ros/tasks") return Response.json({ tasks: [] });
+    if (path === "/api/ros/map") return Response.json({ map: null });
+    if (path === "/api/ros/ops/plan") return Response.json({ active_task_id: "", mode: "idle", drop_zone: { x: 25.0, y: 25.0 }, current_action: null, upcoming_actions: [], planned_path_m: [], pending_review_ids: [], updated_at: 0 });
+    if (path === "/api/setup") return Response.json({ device: null, accountConfigured: true, pinConfigured: true });
+    return Response.json({ available: true, session_enabled: true, state: { connected: true, battery_known: true, battery_fraction: 0.9, evidence: { valid: true, stale: false } }, camera: null, arm: null, calibration: null });
+  });
+  await act(async () => root.render(createElement(App, { session: Promise.resolve({ authenticated: true }) })));
+  await flush();
+
+  await act(async () => button("Enable Tank Controls")!.click()); await flush();
+  await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "w", bubbles: true })); });
+  await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keyup", { key: "w", bubbles: true })); });
+  await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })); });
+  await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keyup", { key: "ArrowUp", bubbles: true })); });
+  await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true })); });
+  await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keyup", { key: " ", code: "Space", bubbles: true })); });
+  await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true })); });
+  await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keyup", { key: " ", code: "Space", bubbles: true })); });
+  await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "r", bubbles: true })); });
+  await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keyup", { key: "r", bubbles: true })); });
+  await act(async () => {
+    window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "q", bubbles: true }));
+    window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "e", bubbles: true }));
+  });
+  await flush();
+
+  const methods = rpcs.map(r => r.method);
+  assert.ok(methods.includes("app_rc_move"));
+  assert.ok(methods.includes("app_rc_stop"));
+  assert.ok(methods.includes("app_arm_direction_move"));
+  assert.ok(methods.includes("app_grip"));
+  assert.ok(methods.includes("app_put_down"));
+  assert.equal(camSelects[0]?.camera, "gripper");
+  assert.equal(tasks[0]?.kind, "patrol_collect");
+});
