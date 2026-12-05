@@ -316,9 +316,13 @@ def world_markers_message(dynamic_layer, saved_at):
         x = float(getattr(entry, 'x', entry['x'] if isinstance(entry, dict) else 0.))
         y = float(getattr(entry, 'y', entry['y'] if isinstance(entry, dict) else 0.))
         r = float(getattr(entry, 'radius_m', entry.get('radius_m', 0.08) if isinstance(entry, dict) else 0.08))
+        decision = getattr(entry, 'decision', entry.get('decision', 'auto') if isinstance(entry, dict) else 'auto')
         if relevance == 'completed':
             color = (0.15, 0.90, 0.35, 0.90)
             ns = 'world_completed'
+        elif decision == 'pending_review':
+            color = (1.0, 0.80, 0.10, 0.95)
+            ns = 'world_pending_review'
         elif is_obs:
             color = (0.95, 0.20, 0.20, 0.90)
             ns = 'world_obstacles'

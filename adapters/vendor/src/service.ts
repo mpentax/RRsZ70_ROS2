@@ -219,7 +219,7 @@ export async function proxyRos(res: ServerResponse, origin: URL, token: string, 
       method, headers: { Authorization: ["Bearer", token].join(" "), ...(body ? { "Content-Type": "application/json" } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}), redirect: "error", signal: AbortSignal.timeout(48_000),
     });
-    const jpeg = response.ok && path === "/api/ros/frame";
+    const jpeg = response.ok && (path === "/api/ros/frame" || path.startsWith("/api/ros/world/thumbnail/"));
     const contentType = response.headers.get("content-type")?.split(";")[0];
     if (contentType !== (jpeg ? "image/jpeg" : "application/json")) throw new Error("Unexpected gateway response");
     const limit = jpeg ? 5 * 1024 * 1024 : 16 * 1024 * 1024;

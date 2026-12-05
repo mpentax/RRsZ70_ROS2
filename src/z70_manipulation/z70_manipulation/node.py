@@ -38,7 +38,7 @@ from z70_mapping.boundary import BoundaryConfig, SessionWorldMap
 from z70_mapping.node import decode_map, quat_yaw
 from . import perception, planner
 from .executor import Executor, UncertainMotion, log_directory, read_arm, read_status
-from .garment_delivery import TowingQualificationConfig
+from .garment_delivery import OpsController, TowingQualificationConfig
 from .goals import GoalContext, GoalSpec, BUILTIN_GOALS
 from .perception import stamp_seconds
 
@@ -71,6 +71,7 @@ class Observations:
         self.state = None; self.arm = None; self.image = None; self.used = None
         self.map_snapshot = None; self.garments = None
         self.dynamic_grid = None; self.world = SessionWorldMap()
+        self._published_thumbs: dict[str, str] = {}
         self.frames = {}; self.metadata = {}
         self.group = ReentrantCallbackGroup()
         self.world_pub = self.node.create_publisher(String, '/z70/world/update', 10)
@@ -105,7 +106,33 @@ class Observations:
                 try:
                     m = decode_map(bytes(self.map_snapshot.raw))
                     self.world.bind_session(bytes(self.map_snapshot.evidence.session_id.uuid), self.map_snapshot.map_index, m.origin, m.width, m.height, m.resolution)
-                    self.world.ingest_observations(msg, m.robot)
+                    img = None
+                    frame = self.frames.get('front')
+                    if frame is not None and getattr(frame, 'data', None):
+                        img = cv2.imdecode(np.frombuffer(frame.data, np.uint8), cv2.IMREAD_COLOR)
+                    updated = self.world.ingest_observations(msg, m.robot, image=img)
+                    for entry in updated:
+                        if entry.thumbnail_id and self._published_thumbs.get(entry.id) != entry.thumbnail_id:
+                            self._published_thumbs[entry.id] = entry.thumbnail_id
+                            try:
+                                self.world_pub.publish(String(data=json.dumps({
+                                    'action': 'upsert',
+                                    'x': entry.x, 'y': entry.y,
+                                    'category': entry.category,
+                                    'mobility': entry.mobility,
+                                    'relevance': entry.relevance,
+                                    'width_m': entry.width_m, 'depth_m': entry.depth_m,
+                                    'radius_m': entry.radius_m,
+                                    'track_id': entry.track_id or entry.id,
+                                    'confidence': entry.confidence,
+                                    'transport_suitability': entry.suitability,
+                                    'suitability_reason': entry.suitability_reason,
+                                    'decision': entry.decision,
+                                    'decision_reason': entry.decision_reason,
+                                    'thumbnail_id': entry.thumbnail_id,
+                                })))
+                            except Exception:
+                                pass
                 except Exception:
                     pass
             self.condition.notify_all()
@@ -634,6 +661,20 @@ class PickServer(Perception):
         self.towing_config = TowingQualificationConfig(
             towing_qualified=towing_qual, qualified_categories=towing_cats, artifact_uri=towing_uri)
         self.patrol_directory = Path(self.declare_parameter('patrol_ledger_directory', str(self.repo / '.local/patrol')).value)
+        self.ops_control = OpsController()
+        self.pub_ops_plan = self.create_publisher(String, '/z70/ops/plan', LATCHED)
+        self.create_subscription(String, '/z70/ops/control', self.on_ops_control, 10, callback_group=self.group)
+        self._last_ops_plan = {
+            'active_task_id': '',
+            'mode': 'idle',
+            'drop_zone': None,
+            'current_action': None,
+            'upcoming_actions': [],
+            'planned_path_m': [],
+            'pending_review_ids': [],
+            'updated_at': time.time(),
+        }
+        self.publish_ops_plan(self._last_ops_plan)
 
         self.action_servers = []
         self.goal_specs = {}
@@ -653,6 +694,32 @@ class PickServer(Perception):
         self.action_servers.append(server)
         self.goal_specs[spec.name] = spec
         return server
+
+    def publish_ops_plan(self, plan: dict):
+        if not isinstance(plan, dict):
+            return
+        self._last_ops_plan = dict(plan)
+        try:
+            self.pub_ops_plan.publish(String(data=json.dumps(self._last_ops_plan)))
+        except Exception:
+            pass
+
+    def on_ops_control(self, msg):
+        try:
+            payload = json.loads(msg.data)
+        except (ValueError, TypeError):
+            return
+        res = self.ops_control.apply(payload)
+        if res.get('ok'):
+            plan = dict(self._last_ops_plan)
+            if res.get('action') == 'pause':
+                plan['mode'] = 'paused'
+            elif res.get('action') == 'resume' and plan.get('mode') == 'paused':
+                plan['mode'] = 'running' if self.active_handle is not None else 'idle'
+            elif res.get('action') == 'set_drop_zone' and 'drop_zone' in res:
+                plan['drop_zone'] = res['drop_zone']
+            plan['updated_at'] = time.time()
+            self.publish_ops_plan(plan)
 
     def _admit_goal(self, spec, req):
         if self.shutdown_requested:
@@ -742,6 +809,17 @@ class PickServer(Perception):
             self.active_handle = None
             self.client = None
             self.deadline = None
+            self.ops_control.reset()
+            self.publish_ops_plan({
+                'active_task_id': '',
+                'mode': 'idle',
+                'drop_zone': self._last_ops_plan.get('drop_zone'),
+                'current_action': None,
+                'upcoming_actions': [],
+                'planned_path_m': [],
+                'pending_review_ids': [e.id for e in self.observations.world.pending_reviews()] if hasattr(self.observations, 'world') else [],
+                'updated_at': time.time(),
+            })
             self.lock.release()
 
     # --- Node Helpers & Subscriptions ---

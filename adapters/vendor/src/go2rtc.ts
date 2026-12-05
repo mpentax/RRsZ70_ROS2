@@ -186,7 +186,7 @@ export function cameraSource(account: CameraAccount, device: DeviceCredentials, 
 
 export class Go2Rtc {
   readonly #origin: string;
-  #warm?: { controller: AbortController; ready: Promise<void> };
+  #warm: Partial<Record<ActiveCamera, { controller: AbortController; ready: Promise<void> }>> = {};
   #idleTimer?: ReturnType<typeof setTimeout>;
   #captures = 0;
   #session = new AbortController();
@@ -208,56 +208,55 @@ export class Go2Rtc {
     await this.unload();
   }
 
-  // Pre-warm both resolution-specific MJPEG receivers (front 1600x1200 and
-  // gripper 1600x896) against the shared z70 WebRTC producer so switching
-  // cameras never requires restarting FFmpeg or go2rtc.
-  async #keepWarm(): Promise<void> {
+  // Warm the requested resolution-specific MJPEG receiver against the shared
+  // z70 WebRTC producer without blocking on the inactive camera lens (whose
+  // resolution filter produces no frames until the robot switches lenses).
+  async #keepWarm(camera: ActiveCamera): Promise<void> {
     clearTimeout(this.#idleTimer);
-    if (!this.#warm) {
+    if (!this.#warm[camera]) {
       const controller = new AbortController();
       const hold = { controller, ready: Promise.resolve() };
-      this.#warm = hold;
-      const streams = [GO2RTC_CAMERA_STREAMS.front, GO2RTC_CAMERA_STREAMS.gripper];
-      let remaining = streams.length;
+      this.#warm[camera] = hold;
+      const stream = GO2RTC_CAMERA_STREAMS[camera];
       hold.ready = (async () => {
         const startup = setTimeout(() => controller.abort(), 30_000);
         startup.unref();
         try {
-          for (const stream of streams) {
-            const response = await fetch(`${this.#origin}/api/stream.mjpeg?src=${stream}`, {
-              redirect: "error", signal: controller.signal,
-            });
-            if (!response.ok || !response.body || !response.headers.get("content-type")?.startsWith("multipart/x-mixed-replace")) {
-              await response.body?.cancel();
-              throw new DriverError("go2rtc did not return a camera image.", response.status);
-            }
-            const reader = response.body.getReader();
-            // Drain without buffering; snapshots read the next decoded JPEG from the active camera stream.
-            void (async () => {
-              try { while (!(await reader.read()).done) { /* discard media */ } }
-              catch { /* retry only on the next frame request, never a login loop */ }
-              finally {
-                reader.releaseLock();
-                if (--remaining === 0 && this.#warm === hold) this.#warm = undefined;
-              }
-            })();
+          const response = await fetch(`${this.#origin}/api/stream.mjpeg?src=${stream}`, {
+            redirect: "error", signal: controller.signal,
+          });
+          if (!response.ok || !response.body || !response.headers.get("content-type")?.startsWith("multipart/x-mixed-replace")) {
+            await response.body?.cancel();
+            throw new DriverError("go2rtc did not return a camera image.", response.status);
           }
+          const reader = response.body.getReader();
+          // Drain without buffering; snapshots read the next decoded JPEG from the active camera stream.
+          void (async () => {
+            try { while (!(await reader.read()).done) { /* discard media */ } }
+            catch { /* retry only on the next frame request, never a login loop */ }
+            finally {
+              reader.releaseLock();
+              if (this.#warm[camera] === hold) delete this.#warm[camera];
+            }
+          })();
           clearTimeout(startup);
         } catch (error) {
           controller.abort();
-          if (this.#warm === hold) this.#warm = undefined;
+          if (this.#warm[camera] === hold) delete this.#warm[camera];
           // No implicit second preview attempt via frame.jpeg after failed startup.
           throw error instanceof DriverError ? error : new DriverError("go2rtc image request failed or timed out.");
         } finally { clearTimeout(startup); }
       })();
     }
-    await this.#warm?.ready;
+    await this.#warm[camera]?.ready;
   }
 
   close(): void {
     clearTimeout(this.#idleTimer);
-    this.#warm?.controller.abort();
-    this.#warm = undefined;
+    for (const key of Object.keys(this.#warm) as ActiveCamera[]) {
+      this.#warm[key]?.controller.abort();
+      delete this.#warm[key];
+    }
   }
 
   constructor(origin = GO2RTC_ORIGIN) {
@@ -382,7 +381,7 @@ export class Go2Rtc {
     const session = this.#activeSignal();
     this.#captures++;
     try {
-      await this.#keepWarm();
+      await this.#keepWarm(camera);
       session.throwIfAborted();
       const response = await fetch(`${this.#origin}/api/frame.jpeg?src=${GO2RTC_CAMERA_STREAMS[camera]}`, {
         redirect: "error", signal: AbortSignal.any([session, AbortSignal.timeout(30_000)]),

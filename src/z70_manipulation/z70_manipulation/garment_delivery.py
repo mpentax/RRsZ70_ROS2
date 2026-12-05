@@ -11,7 +11,7 @@ import uuid
 
 import cv2
 import numpy as np
-from z70_mapping.boundary import BoundaryConfig, SessionWorldMap, check_corridor_containment, compute_safe_interior, mobility_from_suitability
+from z70_mapping.boundary import BoundaryConfig, SessionWorldMap, check_corridor_containment, compute_safe_interior, mobility_from_suitability, save_object_thumbnail
 from . import perception, planner
 from .executor import forward_gain, read_arm, read_status, yaw_gain
 from .perception import transform_xy
@@ -97,7 +97,7 @@ class PinAndGoNavigator:
                 and type(common) is int and ((common >> 6) & 15) == 0
                 and status.get('error_code') == 0 and status.get('battery', 0) > 15
                 and status.get('in_cleaning') is False and status.get('in_returning') is False
-                and status.get('state') in (3, 8, 15, 16))
+                and status.get('state') in (3, 8, 15, 16, 100))
 
     def snapshot(self, refresh=False):
         s = self.observations.navigation_snapshot(refresh=refresh, max_age_s=self.max_pose_age_s)
@@ -111,22 +111,35 @@ class PinAndGoNavigator:
         self.position = list(m.robot[:2])
         return s
 
-    def validate(self, s):
+    @staticmethod
+    def _near_dock(m, pos_xy) -> bool:
+        dock = getattr(m, 'dock', None)
+        return (dock is not None and len(dock) >= 2
+                and all(v is not None and math.isfinite(v) for v in dock[:2])
+                and math.dist(pos_xy, dock[:2]) <= 0.45)
+
+    def validate(self, s, *, allow_dock_zone: bool = False):
         m = s.map
         dyn = dynamic_obstacles(self.observations, s, m.robot[:2] if m.robot else None)
         b = compute_safe_interior(m, s.labels, self.config, m.robot, dynamic_obstacles=dyn)
-        if b.selection_method not in ('robot_safe_cell', 'nearest_safe_cell') or not inside(b, m.robot[:2]):
-            raise NavigationRejected('UNLOCALIZED_MAP')
+        in_safe = b.selection_method in ('robot_safe_cell', 'nearest_safe_cell') and inside(b, m.robot[:2])
+        if not in_safe:
+            if not (allow_dock_zone and self._near_dock(m, m.robot[:2]) and bool(b.reachable_mask.any())):
+                raise NavigationRejected('UNLOCALIZED_MAP')
         if not inside(b, self.target):
             raise NavigationRejected('TARGET_OUTSIDE_INTERIOR')
         return b
 
-    def monitor_boundary(self, baseline, boundary, snapshot):
+    def monitor_boundary(self, baseline, boundary, snapshot, *, allow_dock_zone: bool = False):
         same_frame = (same_map_frame(map_identity(baseline), map_identity(snapshot))
                       and getattr(snapshot, 'session_id', None) == getattr(baseline, 'session_id', None))
         try:
-            valid = (same_frame and inside(boundary, self.position, self.stopping_margin_m)
-                     and inside(self.validate(snapshot), self.position, self.stopping_margin_m))
+            if allow_dock_zone and self._near_dock(snapshot.map, self.position):
+                self.validate(snapshot, allow_dock_zone=True)
+                valid = same_frame
+            else:
+                valid = (same_frame and inside(boundary, self.position, self.stopping_margin_m)
+                         and inside(self.validate(snapshot), self.position, self.stopping_margin_m))
         except NavigationRejected:
             valid = False
         if not valid:
@@ -152,10 +165,12 @@ class PinAndGoNavigator:
             if moving: self.stop(); moving = False
             return self.result(code)
         try:
-            if not self.stowed(self.status()):
+            initial_status = self.status()
+            if not self.stowed(initial_status):
                 return self.result('ARM_NOT_STOWED')
             baseline = self.snapshot(refresh=not goal.dry_run)
-            boundary = self.validate(baseline)
+            allow_dock = initial_status.get('state') in (8, 100) and self._near_dock(baseline.map, baseline.map.robot[:2])
+            boundary = self.validate(baseline, allow_dock_zone=allow_dock)
             if goal.dry_run:
                 return self.result('DRY_RUN_VALID')
             if self.cancelled():
@@ -185,14 +200,14 @@ class PinAndGoNavigator:
                 if self.hazard() or not self.stowed(status := self.status()):
                     return abort('BOUNDARY_ABORT')
                 s = self.snapshot(refresh=True)
-                self.monitor_boundary(baseline, boundary, s)
+                self.monitor_boundary(baseline, boundary, s, allow_dock_zone=allow_dock)
                 state = status.get('state')
                 saw_motion |= state in (15, 16) or math.dist(initial, self.position) > .03
                 self.feedback(phase=3, reason='MONITORING', current_position_m=list(self.position),
                               remaining_distance_m=math.dist(self.position, self.target))
                 if state == 3 and (saw_motion or self.clock() - started >= self.settle_s):
                     final = self.snapshot(refresh=True)
-                    self.monitor_boundary(baseline, boundary, final)
+                    self.monitor_boundary(baseline, boundary, final, allow_dock_zone=allow_dock)
                     if self.cancelled() or self.clock() >= deadline:
                         return abort('TIMED_OUT' if self.clock() >= deadline else 'CANCELLED')
                     final_status = self.status()
@@ -221,8 +236,17 @@ class TowingQualificationConfig:
     artifact_uri: str = 'qualified'
 
 
-def transport_policy(garment, allow_towing, config=None):
+def transport_policy(garment, allow_towing, config=None, world_entry=None):
     config = config or TowingQualificationConfig()
+    decision = getattr(world_entry, 'decision', None) if world_entry is not None else None
+    if decision == 'approved_lift':
+        return None
+    if decision == 'approved_tow':
+        return None
+    if decision == 'pending_review':
+        return 'PENDING_OPERATOR_REVIEW'
+    if decision in ('rejected_obstacle', 'ignored'):
+        return 'OPERATOR_REJECTED'
     suitability = garment.transport_suitability
     if suitability == 1:
         return None
@@ -327,7 +351,7 @@ class GarmentDeliverer:
         self.clock=clock; self.deadline=math.inf; self.latest_observation=None
         self.initial_identity=None; self.target_track_id=target_track_id
         self.position=[0.,0.]; self.track=None; self.frames=[]; self.stowed=False
-        self.attempt_id=str(uuid.uuid4()); self.holding=False
+        self.attempt_id=str(uuid.uuid4()); self.holding=False; self.last_thumbnail_id=''
 
     def result(self, code, detail=''):
         value=dict(status_code=code, delivered=code=='DELIVERED',stowed=self.stowed,
@@ -580,7 +604,17 @@ class GarmentDeliverer:
             if loaded_route(b,self.position,target) is None: return self.result('LOADED_ROUTE_BLOCKED')
             self.track,batch=self.acquire(goal.category,key=self.target_track_id)
             if self.track is None: return self.result('NO_CONFIRMED_GARMENT')
-            rejection=transport_policy(self.track,goal.allow_towing,self.towing)
+            wm=self.observations.world_map() if hasattr(self.observations,'world_map') else None
+            tid=track_key(self.track)
+            world_entry=None
+            if wm is not None:
+                if tid:
+                    world_entry=wm.entries.get(tid) or next((e for e in wm.entries.values() if e.track_id==tid),None)
+                if world_entry is None and hasattr(self.track,'floor_contact_m'):
+                    p=self.track.floor_contact_m
+                    ox,oy=transform_xy((p.x,p.y),self.current_pose)
+                    world_entry=wm._find_near(ox,oy)
+            rejection=transport_policy(self.track,goal.allow_towing,self.towing,world_entry=world_entry)
             if rejection: return self.result(rejection)
             if goal.dry_run: return self.result('DRY_RUN_VALID')
             self.guard()
@@ -609,13 +643,17 @@ class GarmentDeliverer:
             self.capture('1-pregrip',after=self.observations.garment_barrier())
             self.payload_uncertain=True
             self.operation('close_jaws',lambda:self.executor.command('app_grip',{'flag':0}))
-            lift_steps=1 if getattr(self.track,'transport_suitability',1)==2 else 2
+            approved_tow=getattr(world_entry,'decision','')=='approved_tow'
+            lift_steps=1 if (approved_tow or getattr(self.track,'transport_suitability',1)==2) else 2
             self.last_lift_steps=lift_steps
             for _ in range(lift_steps):
                 self.operation('lift',lambda:self.executor.command('app_arm_direction_move',{'direction':1}))
             self.capture('2-lifted',after=self.observations.garment_barrier())
             self.capture('3-verify',after=self.observations.garment_barrier())
             if not self.held_check(self.track,self.frames):
+                ev=next((f for f in reversed(self.frames) if f.get('stage') in ('2-lifted','1-pregrip')),None)
+                if ev is not None:
+                    self.last_thumbnail_id=save_object_thumbnail(ev['image'],getattr(self.track,'bbox_px',None),key or self.attempt_id)
                 self.operation('miss_open_jaws',self.executor.open_jaws)
                 self.payload_uncertain=False
                 raise DeliveryRejected('GRASP_MISS')
@@ -765,6 +803,82 @@ class PatrolLedger:
             ledger_uri=self.path.resolve().as_uri(),detail='All reachable coverage cleared' if complete else 'Unresolved rooms, views, or garments remain')
 
 
+class OpsController:
+    """Thread-safe operator interaction state for an active patrol or mission."""
+
+    def __init__(self):
+        import threading as _threading
+        self._lock = _threading.Lock()
+        self._paused = False
+        self._skip_requested = False
+        self._prioritized_id = ''
+        self._drop_zone: tuple[float, float] | None = None
+
+    @property
+    def paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
+    @property
+    def prioritized_id(self) -> str:
+        with self._lock:
+            return self._prioritized_id
+
+    @property
+    def drop_zone(self) -> tuple[float, float] | None:
+        with self._lock:
+            return self._drop_zone
+
+    def reset(self) -> None:
+        with self._lock:
+            self._paused = False
+            self._skip_requested = False
+            self._prioritized_id = ''
+            self._drop_zone = None
+
+    def consume_skip(self) -> bool:
+        with self._lock:
+            flag = self._skip_requested
+            self._skip_requested = False
+            return flag
+
+    def clear_priority(self, ident: str = '') -> None:
+        with self._lock:
+            if not ident or self._prioritized_id == ident:
+                self._prioritized_id = ''
+
+    def apply(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            return {'ok': False, 'error': 'invalid_payload'}
+        action = str(payload.get('action', '')).strip().lower()
+        with self._lock:
+            if action == 'pause':
+                self._paused = True
+                return {'ok': True, 'action': 'pause', 'paused': True}
+            if action == 'resume':
+                self._paused = False
+                return {'ok': True, 'action': 'resume', 'paused': False}
+            if action == 'skip_current':
+                self._skip_requested = True
+                return {'ok': True, 'action': 'skip_current'}
+            if action == 'prioritize_object':
+                ident = str(payload.get('id') or payload.get('track_id') or '').strip()
+                if not ident:
+                    return {'ok': False, 'error': 'missing_id'}
+                self._prioritized_id = ident
+                return {'ok': True, 'action': 'prioritize_object', 'id': ident}
+            if action == 'set_drop_zone':
+                try:
+                    x, y = float(payload['x_m']), float(payload['y_m'])
+                except (KeyError, TypeError, ValueError):
+                    return {'ok': False, 'error': 'invalid_coordinates'}
+                if not (math.isfinite(x) and math.isfinite(y) and -100 <= x <= 100 and -100 <= y <= 100):
+                    return {'ok': False, 'error': 'out_of_range'}
+                self._drop_zone = (x, y)
+                return {'ok': True, 'action': 'set_drop_zone', 'drop_zone': {'x': x, 'y': y}}
+        return {'ok': False, 'error': 'unsupported_action'}
+
+
 class PatrolCollector:
     STATES=('LOCALIZE_AND_VERIFY_CONTEXT','SELECT_REACHABLE_WAYPOINT','UNLOADED_TRANSIT','OBSERVE',
         'SELECT_SUPPORTED_GARMENT','DEPLOY_AND_REACQUIRE','GRASP_AND_VERIFY','QUALIFIED_LOADED_TRANSPORT',
@@ -773,7 +887,8 @@ class PatrolCollector:
     def __init__(self,observations,executor,ledger,*,boundary_config=None,towing_config=None,
                  pose=None,map_odom=None,feedback=lambda **_:None,delivery_factory=GarmentDeliverer,
                  navigator_factory=None,reserve_for_loaded_transit_and_dock=25.,resume_battery_pct=80.,
-                 sleep=time.sleep,clock=time.monotonic,world=None):
+                 sleep=time.sleep,clock=time.monotonic,world=None,ops_plan=lambda _:None,
+                 ops_control: OpsController | None = None, task_id: str = ''):
         self.observations=observations; self.executor=executor; self.ledger=ledger
         self.config=boundary_config or BoundaryConfig(); self.towing=towing_config or TowingQualificationConfig()
         self.pose=pose; self.map_odom=map_odom; self.feedback=feedback
@@ -781,12 +896,83 @@ class PatrolCollector:
         self.reserve=reserve_for_loaded_transit_and_dock; self.resume=resume_battery_pct
         self.sleep=sleep; self.clock=clock; self.deadline=math.inf; self.latest_observation=None; self.position=[0.,0.]
         self.world = world or (observations.world_map() if hasattr(observations, 'world_map') else SessionWorldMap())
+        self.ops_plan = ops_plan
+        self.ops_control = ops_control
+        self.task_id = str(task_id or '')
+        self._drop_xy: tuple[float, float] = (0., 0.)
+        self._current_action: dict | None = None
+        self._planned_path: list[list[float]] = []
+        self._allow_towing: bool = False
+
+    def _publish_plan(self, *, mode: str = 'running', visited_keys: set[str] | None = None) -> None:
+        if not callable(self.ops_plan):
+            return
+        visited = visited_keys or set()
+        upcoming: list[dict] = []
+        if self.world is not None:
+            allowed_mob = ('pickupable', 'draggable') if self._allow_towing else ('pickupable',)
+            objs = self.world.pending_objectives(tuple(self.position), allowed_mobility=allowed_mob)
+            prio = self.ops_control.prioritized_id if self.ops_control is not None else ''
+            if prio:
+                objs.sort(key=lambda e: (0 if (e.id == prio or e.track_id == prio) else 1, math.hypot(e.x - self.position[0], e.y - self.position[1])))
+            for obj in objs:
+                upcoming.append({
+                    'op': 'deliver_garment',
+                    'label': f'Deliver {obj.category} ({obj.decision if obj.decision != "auto" else obj.mobility})',
+                    'target_id': obj.id,
+                    'target_xy': [round(obj.x, 3), round(obj.y, 3)],
+                    'mobility': obj.mobility,
+                    'decision': obj.decision,
+                })
+        wps = self.ledger.data.get('waypoints', {})
+        rem = [k for k, w in wps.items() if k not in visited and w.get('status') not in ('CLEARED', 'UNREACHABLE')]
+        rem.sort(key=lambda k: self._waypoint_priority(k, allow_towing=self._allow_towing))
+        for k in rem[:12]:
+            w = wps[k]
+            upcoming.append({
+                'op': 'patrol_waypoint',
+                'label': f'Inspect room S{w.get("segment_id", "?")}',
+                'target_xy': [round(float(w['x']), 3), round(float(w['y']), 3)],
+                'segment_id': w.get('segment_id'),
+                'status': w.get('status', 'UNVISITED'),
+            })
+        pending_rev = [e.id for e in self.world.pending_reviews(tuple(self.position))] if self.world is not None else []
+        try:
+            self.ops_plan({
+                'active_task_id': self.task_id,
+                'mode': mode,
+                'drop_zone': {'x': round(float(self._drop_xy[0]), 3), 'y': round(float(self._drop_xy[1]), 3)},
+                'current_action': self._current_action,
+                'upcoming_actions': upcoming,
+                'planned_path_m': [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in self._planned_path[:64]],
+                'pending_review_ids': pending_rev,
+                'updated_at': time.time(),
+            })
+        except Exception:
+            pass
+
+    def _wait_if_paused(self, visited_keys: set[str] | None = None) -> None:
+        if self.ops_control is None or not self.ops_control.paused:
+            return
+        if self.executor:
+            try:
+                self.executor.end_rc()
+            except (LookupError, TimeoutError, InterruptedError):
+                pass
+        self._publish_plan(mode='paused', visited_keys=visited_keys)
+        while self.ops_control.paused:
+            self.guard()
+            self.sleep(0.2)
+        self._publish_plan(mode='running', visited_keys=visited_keys)
 
     def state(self,state):
         self.ledger.data['state']=state; self.ledger.save()
         totals=self.ledger.summary()
         self.feedback(phase=3,state=state,reason='NONE',waypoints_visited=totals['waypoints_visited'],
             items_delivered=totals['items_delivered'],items_skipped=totals['items_skipped'],current_position_m=list(self.position))
+        if self._current_action is not None:
+            self._current_action = {**self._current_action, 'stage': state}
+        self._publish_plan(mode='paused' if (self.ops_control and self.ops_control.paused) else 'running')
 
     def guard(self):
         if self.clock()>=self.deadline: raise DeliveryRejected('TIMED_OUT')
@@ -878,11 +1064,11 @@ class PatrolCollector:
             barrier=self.observations.garment_barrier()
             batch=self.observations.garment_snapshot(after=barrier)
             pose=self._pose()
-            if self.world is not None and pose is not None:
-                self.world.ingest_observations(batch, pose)
             valid=batch.model_available and batch.geofence_active
             source=bytes(batch.evidence.session_id.uuid).hex()+':'+str(batch.evidence.sequence)
             frame=self.observations.garment_frame(after=barrier)
+            if self.world is not None and pose is not None:
+                self.world.ingest_observations(batch, pose, image=frame.get('image'))
             empty=not batch.garments
             self.ledger.data['waypoints'].setdefault(key,dict(status='UNVISITED',views=[]))
             self.ledger.observe(key,heading=pose[2],frame_id=source,valid=valid,
@@ -895,6 +1081,7 @@ class PatrolCollector:
         wx, wy = float(wp['x']), float(wp['y'])
         dist = math.dist(self.position, (wx, wy))
         if self.world is not None:
+            prio = self.ops_control.prioritized_id if self.ops_control is not None else ''
             allowed_mob = ('pickupable', 'draggable') if allow_towing else ('pickupable',)
             for obj in self.world.pending_objectives(tuple(self.position), allowed_mobility=allowed_mob):
                 nearest_key = min(
@@ -903,7 +1090,8 @@ class PatrolCollector:
                                              float(self.ledger.data['waypoints'][k]['y']) - obj.y),
                 )
                 if key == nearest_key or math.hypot(obj.x - wx, obj.y - wy) <= 0.65:
-                    return (0, math.hypot(obj.x - self.position[0], obj.y - self.position[1]) + 0.1 * math.hypot(obj.x - wx, obj.y - wy))
+                    tier = -1 if (prio and (obj.id == prio or obj.track_id == prio)) else 0
+                    return (tier, math.hypot(obj.x - self.position[0], obj.y - self.position[1]) + 0.1 * math.hypot(obj.x - wx, obj.y - wy))
         return (1, dist)
 
     def execute(self,goal):
@@ -912,13 +1100,15 @@ class PatrolCollector:
                 or not 1<=goal.max_items<=1000):
             return dict(self.ledger.completion(),status_code='INVALID_INPUT')
         self.deadline=self.clock()+goal.max_duration_s
+        self._drop_xy = (float(goal.drop_x_m), float(goal.drop_y_m))
+        self._allow_towing = bool(goal.allow_towing)
         attempted=0
         try:
             snapshot,b=self.verify_context(refresh=not goal.dry_run)
             pose=self._pose(snapshot)
             loaded_boundary=compute_safe_interior(snapshot.map,snapshot.labels,
                 replace(self.config,deployed_arm_extension_m=.10),pose,dynamic_obstacles=dynamic_obstacles(self.observations,snapshot,pose[:2],self.world))
-            if loaded_route(loaded_boundary,pose[:2],(goal.drop_x_m,goal.drop_y_m)) is None:
+            if loaded_route(loaded_boundary,pose[:2],self._drop_xy) is None:
                 return dict(self.ledger.completion(),status_code='LOADED_ROUTE_BLOCKED',detail='No safe deployed-arm route to staging drop')
             if goal.dry_run:
                 return dict(self.ledger.completion(),status_code='DRY_RUN_VALID',dry_run_valid=True,completed=False,partial_completion=False)
@@ -935,6 +1125,9 @@ class PatrolCollector:
             visited_keys: set[str] = set()
             while True:
                 self.guard()
+                self._wait_if_paused(visited_keys)
+                if self.ops_control is not None and self.ops_control.drop_zone is not None:
+                    self._drop_xy = self.ops_control.drop_zone
                 snapshot,b=self.verify_context()
                 candidates = [k for k, w in self.ledger.data['waypoints'].items()
                               if k not in visited_keys and w['status'] not in ('CLEARED', 'UNREACHABLE')]
@@ -944,6 +1137,18 @@ class PatrolCollector:
                 visited_keys.add(key)
                 waypoint=self.ledger.data['waypoints'].get(key)
                 if waypoint is None or waypoint['status'] in ('CLEARED','UNREACHABLE'): continue
+                if self.ops_control is not None and self.ops_control.consume_skip():
+                    self._publish_plan(mode='running', visited_keys=visited_keys)
+                    continue
+                self._current_action = {
+                    'op': 'patrol_waypoint',
+                    'label': f'Navigate to room S{waypoint.get("segment_id", "?")}',
+                    'stage': 'SELECT_REACHABLE_WAYPOINT',
+                    'target_xy': [round(float(waypoint['x']), 3), round(float(waypoint['y']), 3)],
+                    'started_at': time.time(),
+                }
+                route_preview = loaded_route(b, tuple(self.position), (float(waypoint['x']), float(waypoint['y'])))
+                self._planned_path = [[float(p[0]), float(p[1])] for p in (route_preview or [(float(waypoint['x']), float(waypoint['y']))])]
                 self.state('SELECT_REACHABLE_WAYPOINT')
                 if self.battery()<self.reserve:
                     self.recharge()
@@ -976,11 +1181,23 @@ class PatrolCollector:
                     except DeliveryRejected:
                         waypoint['status']='UNREACHABLE'; self.ledger.save(); continue
                     self.position=list(mover.position)
+                self._wait_if_paused(visited_keys)
+                self._current_action = {
+                    'op': 'observe',
+                    'label': f'Scan room S{waypoint.get("segment_id", "?")}',
+                    'stage': 'OBSERVE',
+                    'target_xy': [round(float(waypoint['x']), 3), round(float(waypoint['y']), 3)],
+                    'started_at': time.time(),
+                }
+                self._planned_path = []
                 self.state('OBSERVE')
                 batch=self.observe_waypoint(key)
                 self.state('SELECT_SUPPORTED_GARMENT')
                 for g in sorted(batch.garments,key=track_key):
                     self.guard()
+                    self._wait_if_paused(visited_keys)
+                    if self.ops_control is not None and self.ops_control.drop_zone is not None:
+                        self._drop_xy = self.ops_control.drop_zone
                     if not (g.contact_valid and g.inside_geofence and g.geofence_verified): continue
                     if getattr(g, 'suitability_reason', '') == 'NON_OBJECTIVE_IGNORED': continue
                     if getattr(g, 'suitability_reason', '') == 'NON_OBJECTIVE_OBSTACLE' or perception.classify_category(getattr(g, 'category', 'garment')) == 'obstacle':
@@ -991,39 +1208,68 @@ class PatrolCollector:
                         self._record_world('obstacle', x=location[0], y=location[1], radius_m=rad, category=g.category, mobility='stationary', relevance='deferred', detail='NON_OBJECTIVE_OBSTACLE', track_id=track_key(g))
                         continue
                     item_key=track_key(g)
-                    if not self.ledger.may_attempt(item_key): continue
-                    if attempted>=goal.max_items: return self.ledger.completion()
                     p=g.floor_contact_m
                     pose=self._pose(max_age_s=5.)
                     location=transform_xy((p.x,p.y),pose).tolist()
-                    if any(v['status']=='DELIVERED' for v in self.ledger.data['items'].values()) and math.dist(location,(goal.drop_x_m,goal.drop_y_m))<=.45:
+                    world_entry = self.world._resolve(location[0], location[1], item_key) if self.world is not None else None
+                    op_approved = getattr(world_entry, 'decision', '') in ('approved_lift', 'approved_tow')
+                    if not op_approved and not self.ledger.may_attempt(item_key): continue
+                    if attempted>=goal.max_items: return self.ledger.completion()
+                    if any(v['status']=='DELIVERED' for v in self.ledger.data['items'].values()) and math.dist(location,self._drop_xy)<=.45:
                         continue
                     aliases=[k for k,v in self.ledger.data['items'].items() if math.dist(v['position'],location)<.15]
-                    if any(not self.ledger.may_attempt(k) for k in aliases): continue
-                    rejection=transport_policy(g,goal.allow_towing,self.towing)
+                    if not op_approved and any(not self.ledger.may_attempt(k) for k in aliases): continue
+                    eff_allow_towing = bool(goal.allow_towing or getattr(world_entry, 'decision', '') == 'approved_tow')
+                    rejection=transport_policy(g,eff_allow_towing,self.towing,world_entry=world_entry)
                     mob=mobility_from_suitability(int(getattr(g,'transport_suitability',1)))
                     if rejection:
                         self.ledger.skip_item(item_key,location,rejection)
                         rad = float(max(0.10, 0.5 * max(getattr(g, 'footprint_width_m', 0.16), getattr(g, 'footprint_depth_m', 0.16))))
-                        self._record_world('upsert', x=location[0], y=location[1], radius_m=rad, category=g.category, mobility=mob, relevance='deferred', detail=rejection, track_id=item_key)
+                        if rejection != 'OPERATOR_REJECTED':
+                            self._record_world('upsert', x=location[0], y=location[1], radius_m=rad, category=g.category, mobility=mob, relevance='deferred', detail=rejection, track_id=item_key, decision='pending_review', decision_reason=rejection)
                         continue
                     if not (g.grasp_valid and g.reachable_for_grasp): continue
+                    if self.ops_control is not None and self.ops_control.consume_skip():
+                        self._publish_plan(mode='running', visited_keys=visited_keys)
+                        continue
                     attempted+=1
+                    self._current_action = {
+                        'op': 'deliver_garment',
+                        'label': f'Deliver {g.category} ({ "tow" if getattr(world_entry, "decision", "") == "approved_tow" else "lift" })',
+                        'stage': 'DEPLOY_AND_REACQUIRE',
+                        'target_id': item_key,
+                        'target_xy': [round(float(location[0]), 3), round(float(location[1]), 3)],
+                        'started_at': time.time(),
+                    }
+                    drop_route = loaded_route(b, tuple(self.position), self._drop_xy)
+                    self._planned_path = [[float(pt[0]), float(pt[1])] for pt in (drop_route or [self._drop_xy])]
+                    self._publish_plan(mode='running', visited_keys=visited_keys)
+                    if op_approved and not self.ledger.may_attempt(item_key) and item_key in self.ledger.data['items']:
+                        self.ledger.data['items'][item_key].update(status='PENDING', attempts=0)
+                        self.ledger.save()
                     self.ledger.begin_item(item_key,location)
                     delivery=self.delivery_factory(self.observations,self.executor,boundary_config=self.config,towing_config=self.towing,
                         pose=self.pose,map_odom=self.map_odom,target_track_id=item_key,journal=self.ledger.journal,reserve_check=lambda:self.battery()<self.reserve,
                         feedback=lambda **f:self.state(f['stage']))
-                    result=delivery.execute(SimpleNamespace(category=g.category,drop_x_m=goal.drop_x_m,drop_y_m=goal.drop_y_m,
-                        max_duration_s=max(1.,self.deadline-self.clock()),allow_towing=goal.allow_towing,dry_run=False))
+                    result=delivery.execute(SimpleNamespace(category=g.category,drop_x_m=self._drop_xy[0],drop_y_m=self._drop_xy[1],
+                        max_duration_s=max(1.,self.deadline-self.clock()),allow_towing=eff_allow_towing,dry_run=False))
                     uncertain=delivery.holding or getattr(delivery,'payload_uncertain',False)
                     status='DELIVERED' if result['delivered'] else 'IN_FLIGHT_UNKNOWN' if uncertain else 'FAILED'
                     self.ledger.finish_item(item_key,status,result['status_code'])
+                    if self.ops_control is not None:
+                        self.ops_control.clear_priority(item_key)
                     if status == 'DELIVERED':
-                        self._record_world('completed', x=goal.drop_x_m, y=goal.drop_y_m, track_id=item_key, category=g.category, mobility=mob, detail='DELIVERED')
+                        self._record_world('completed', x=self._drop_xy[0], y=self._drop_xy[1], track_id=item_key, category=g.category, mobility=mob, detail='DELIVERED')
                     elif status == 'FAILED':
-                        self._record_world('failed', x=location[0], y=location[1], track_id=item_key, detail=result['status_code'])
-                        if not self.ledger.may_attempt(item_key):
-                            self._record_world('upsert', x=location[0], y=location[1], radius_m=0.12, category=g.category, mobility=mob, relevance='deferred', detail=result['status_code'], track_id=item_key)
+                        thumb_id = getattr(delivery, 'last_thumbnail_id', '')
+                        if result['status_code'] in ('GRASP_MISS', 'GARMENT_SLIPPED_DURING_TRANSPORT'):
+                            self._record_world('review', id=item_key, track_id=item_key, x=location[0], y=location[1],
+                                               decision='pending_review', reason='LIFT_FAILED_HEAVY', thumbnail_id=thumb_id)
+                        else:
+                            self._record_world('failed', x=location[0], y=location[1], track_id=item_key, detail=result['status_code'])
+                            if not self.ledger.may_attempt(item_key):
+                                self._record_world('review', id=item_key, track_id=item_key, x=location[0], y=location[1],
+                                                   decision='pending_review', reason=result['status_code'], thumbnail_id=thumb_id)
                     if result['status_code']=='SAFE_RELEASE_BEFORE_DOCK':
                         self.recharge(delivery)
                         break
