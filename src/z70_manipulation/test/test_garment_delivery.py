@@ -787,3 +787,60 @@ def test_ops_controller_and_operator_towing_policy():
     assert transport_policy(heavy_garment, True, world_entry=rejected) == 'OPERATOR_REJECTED'
 
 
+def test_deliverer_world_entry_lookup_by_track_id_and_transformed_footprint():
+    import math
+    from z70_mapping.boundary import SessionWorldMap
+
+    pose = (1.0, 2.0, math.pi / 2)
+    m = _grid_map(size=40, pose=pose)
+    wm = SessionWorldMap()
+    wm.bind_session('lookup-s1', 1, (0., 0.), 40, 40, 0.1)
+
+    tid_exact = 'aa' * 16
+    tid_other = 'bb' * 16
+    tid_coord = 'cc' * 16
+
+    # Exact track_id match takes precedence even when stored far from garment coordinates.
+    wm.upsert_object(3.5, 3.5, category='hoodie', mobility='draggable', relevance='objective',
+                     track_id=tid_exact, decision='approved_tow')
+    garment_exact = NS(
+        category='hoodie', transport_suitability=2, reachable_for_grasp=True,
+        inside_geofence=True, geofence_verified=True, grasp_valid=True, contact_valid=True,
+        floor_contact_m=NS(x=0.4, y=-0.1), track_id=NS(uuid=list(bytes.fromhex(tid_exact))),
+    )
+    obs = NS(
+        navigation_snapshot=lambda **_: NS(
+            map=m, labels={1: 'room'}, map_index=1, map_sequence=1,
+            current_pose_verified=True, active_floor_verified=True, cache_age_s=0., evidence=None,
+        ),
+        garment_snapshot=lambda **_: NS(garments=[garment_exact], evidence=None),
+        world_map=lambda: wm,
+    )
+    deliverer = GarmentDeliverer(obs, None, boundary_config=BoundaryConfig(allowed_segments=(1,)), target_track_id=tid_exact)
+    goal = NS(category='hoodie', drop_x_m=2., drop_y_m=2., max_duration_s=60., allow_towing=False, dry_run=True)
+    assert deliverer.execute(goal)['status_code'] == 'DRY_RUN_VALID'
+
+    wm.apply_decision(ident=tid_exact, decision='rejected_obstacle', reason='OPERATOR_NO')
+    assert deliverer.execute(goal)['status_code'] == 'OPERATOR_REJECTED'
+
+    # Fallback lookup transforms floor_contact_m into map frame:
+    # pose=(1.0, 2.0, pi/2), local=(0.4, -0.1) -> map=(1.1, 2.4).
+    # Distractor at map origin (0.0, 0.0) must not match.
+    wm.upsert_object(0.0, 0.0, category='hoodie', mobility='stationary', relevance='deferred',
+                     track_id='dd' * 16, decision='rejected_obstacle')
+    wm.upsert_object(1.1, 2.4, category='hoodie', mobility='draggable', relevance='objective',
+                     track_id=tid_other, decision='approved_tow')
+    garment_coord = NS(
+        category='hoodie', transport_suitability=2, reachable_for_grasp=True,
+        inside_geofence=True, geofence_verified=True, grasp_valid=True, contact_valid=True,
+        floor_contact_m=NS(x=0.4, y=-0.1), track_id=NS(uuid=list(bytes.fromhex(tid_coord))),
+    )
+    obs.garment_snapshot = lambda **_: NS(garments=[garment_coord], evidence=None)
+    coord_deliverer = GarmentDeliverer(obs, None, boundary_config=BoundaryConfig(allowed_segments=(1,)), target_track_id=tid_coord)
+    assert coord_deliverer.execute(goal)['status_code'] == 'DRY_RUN_VALID'
+
+    wm.apply_decision(ident=tid_other, decision='pending_review', reason='CHECK_WEIGHT')
+    assert coord_deliverer.execute(goal)['status_code'] == 'PENDING_OPERATOR_REVIEW'
+
+
+
