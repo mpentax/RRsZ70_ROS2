@@ -726,11 +726,28 @@ class SessionWorldMap:
             ident = str(payload.get('id') or payload.get('track_id') or '')
             x = float(payload['x']) if payload.get('x') is not None else None
             y = float(payload['y']) if payload.get('y') is not None else None
+            reason = str(payload.get('reason') or payload.get('detail') or '')
+            thumbnail_id = str(payload.get('thumbnail_id', ''))
             entry = self.apply_decision(
                 ident=ident, x=x, y=y, decision=decision,
-                reason=str(payload.get('reason') or payload.get('detail') or ''),
-                thumbnail_id=str(payload.get('thumbnail_id', '')),
+                reason=reason, thumbnail_id=thumbnail_id,
             )
+            if entry is None and action == 'review' and x is not None and y is not None:
+                mob = str(payload.get('mobility') or (
+                    mobility_from_suitability(int(payload['transport_suitability']))
+                    if 'transport_suitability' in payload else 'pickupable'
+                ))
+                relevance = 'deferred' if decision in ('pending_review', 'rejected_obstacle') else (
+                    'ignored' if decision == 'ignored' else 'objective'
+                )
+                entry = self.upsert_object(
+                    x, y, category=str(payload.get('category', 'object')),
+                    mobility=mob, relevance=relevance,
+                    radius_m=float(payload['radius_m']) if payload.get('radius_m') is not None else None,
+                    track_id=ident, detail=reason, confirmed=True,
+                    decision=decision, decision_reason=reason,
+                    thumbnail_id=thumbnail_id,
+                )
             return entry is not None
         if action in ('upsert', 'objective'):
             mob = str(payload.get('mobility') or (

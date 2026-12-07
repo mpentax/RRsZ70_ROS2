@@ -814,3 +814,33 @@ def test_world_triage_decisions_and_thumbnail_capture(tmp_path, monkeypatch):
     monkeypatch.setenv('Z70_THUMBNAIL_DIR', str(bad_root))
     assert save_object_thumbnail(img, [20, 30, 40, 40], 'item_io_fail') == ''
 
+
+def test_world_review_event_upserts_missing_entry():
+    world = SessionWorldMap()
+    world.bind_session('triage-s2', 0, (0., 0.), 60, 60, .05)
+    assert world.apply_event({'action': 'decide', 'id': 'missing_01', 'decision': 'approved_lift'}) is False
+    assert 'missing_01' not in world.entries
+
+    assert world.apply_event({
+        'action': 'review',
+        'id': 'unseen_01',
+        'track_id': 'unseen_01',
+        'x': 2.0,
+        'y': 1.5,
+        'radius_m': 0.14,
+        'category': 'towel',
+        'mobility': 'draggable',
+        'decision': 'pending_review',
+        'reason': 'LIFT_FAILED_HEAVY',
+        'thumbnail_id': 'thumb_unseen_01',
+    }) is True
+    entry = world.entries['unseen_01']
+    assert entry.decision == 'pending_review'
+    assert entry.decision_reason == 'LIFT_FAILED_HEAVY'
+    assert entry.relevance == 'deferred'
+    assert entry.category == 'towel'
+    assert entry.mobility == 'draggable'
+    assert entry.thumbnail_id == 'thumb_unseen_01'
+    assert world.pending_reviews() == [entry]
+
+

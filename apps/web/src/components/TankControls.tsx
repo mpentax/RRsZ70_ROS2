@@ -50,6 +50,8 @@ export function TankControls({
 
   const keysRef = useRef<Set<string>>(new Set());
   const rcReadyRef = useRef<Promise<void> | null>(null);
+  const rcReadyGenRef = useRef(0);
+  const rcTeardownRef = useRef<Promise<void> | null>(null);
   const rcStartedRef = useRef(false);
   const rcSessionGenRef = useRef(0);
   const seqRef = useRef(1);
@@ -81,35 +83,54 @@ export function TankControls({
   }, []);
 
   const teardownRcSession = useCallback(() => {
-    void robotRpc({ method: "app_rc_stop", params: [], timeoutMs: 2500 })
+    const p = robotRpc({ method: "app_rc_stop", params: [], timeoutMs: 2500 })
       .catch(() => {})
       .then(() => robotRpc({ method: "app_rc_end", params: [], timeoutMs: 2500 }))
+      .catch(() => {})
       .then(() => robotRpc({ method: "app_pick_up_enter_exit", params: { flag: 0 }, timeoutMs: 2500 }))
-      .then(r => onOutcomeRef.current?.(r))
-      .catch(() => {});
+      .then(r => { onOutcomeRef.current?.(r); })
+      .catch(() => {})
+      .finally(() => {
+        if (rcTeardownRef.current === p) rcTeardownRef.current = null;
+      });
+    rcTeardownRef.current = p;
+    return p;
   }, []);
 
   const ensureRcStarted = useCallback(async () => {
-    if (rcStartedRef.current || !enabledRef.current || controlStoppedRef.current) return;
-    if (!rcReadyRef.current) {
+    while (!rcStartedRef.current && enabledRef.current && !controlStoppedRef.current) {
+      if (rcReadyRef.current) {
+        const readyGen = rcReadyGenRef.current;
+        await rcReadyRef.current;
+        if (readyGen === rcSessionGenRef.current) return;
+        continue;
+      }
+      if (rcTeardownRef.current) {
+        await rcTeardownRef.current;
+        continue;
+      }
       const sessionGen = rcSessionGenRef.current;
-      rcReadyRef.current = (async () => {
+      rcReadyGenRef.current = sessionGen;
+      let startPromise: Promise<void> | null = null;
+      startPromise = (async () => {
         try {
           await robotRpc({ method: "app_rc_start", params: [], timeoutMs: 4000 });
           if (rcSessionGenRef.current !== sessionGen || !enabledRef.current || controlStoppedRef.current) {
             rcStartedRef.current = false;
-            if (!controlStoppedRef.current) teardownRcSession();
+            if (!controlStoppedRef.current) await teardownRcSession();
             return;
           }
           rcStartedRef.current = true;
         } catch {
           rcStartedRef.current = false;
         } finally {
-          rcReadyRef.current = null;
+          if (rcReadyRef.current === startPromise) rcReadyRef.current = null;
         }
       })();
+      rcReadyRef.current = startPromise;
+      await startPromise;
+      if (sessionGen === rcSessionGenRef.current) return;
     }
-    await rcReadyRef.current;
   }, [teardownRcSession]);
 
   const stopDrive = useCallback((endSession = false) => {

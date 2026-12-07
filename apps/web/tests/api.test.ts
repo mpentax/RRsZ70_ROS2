@@ -573,3 +573,79 @@ test("tank controls mode dispatches WASD drive, arrow arm IK, space pinch toggle
   assert.equal(camSelects[0]?.camera, "gripper");
   assert.equal(tasks[0]?.kind, "patrol_collect");
 });
+
+test("tank controls teardown still exits pickup mode when app_rc_end fails", async t => {
+  const { root, button } = dom(t);
+  const rpcs: Array<{ method: string; params: unknown }> = [];
+  t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+    if (path === "/api/ros/rpc" && init?.method === "POST") {
+      const body = JSON.parse(init.body as string) as { method: string; params: unknown };
+      rpcs.push(body);
+      if (body.method === "app_rc_end") return new Response("boom", { status: 500 });
+      return Response.json({ outcome: { dispatch: 1, response: 1, error_code: "NONE" }, result_json: "[\"ok\"]" });
+    }
+    if (path === "/api/ros/tasks") return Response.json({ tasks: [] });
+    if (path === "/api/ros/map") return Response.json({ map: null });
+    if (path === "/api/ros/ops/plan") return Response.json({ active_task_id: "", mode: "idle", drop_zone: { x: 25.0, y: 25.0 }, current_action: null, upcoming_actions: [], planned_path_m: [], pending_review_ids: [], updated_at: 0 });
+    if (path === "/api/setup") return Response.json({ device: null, accountConfigured: true, pinConfigured: true });
+    return Response.json({ available: true, session_enabled: true, state: { connected: true, battery_known: true, battery_fraction: 0.9, evidence: { valid: true, stale: false } }, camera: null, arm: null, calibration: null });
+  });
+  await act(async () => root.render(createElement(App, { session: Promise.resolve({ authenticated: true }) })));
+  await flush();
+
+  await act(async () => button("Enable Tank Controls")!.click()); await flush();
+  await act(async () => button("Exit Tank Controls")!.click()); await flush();
+  await flush();
+
+  const methods = rpcs.map(r => r.method);
+  assert.ok(methods.includes("app_rc_end"));
+  assert.ok(methods.includes("app_pick_up_enter_exit"));
+});
+
+test("tank controls re-press during in-flight app_rc_start restarts RC and drives on the same press", async t => {
+  const { window, root, button } = dom(t);
+  const rpcs: Array<{ method: string; params: unknown }> = [];
+  let resolveFirstStart!: () => void;
+  let rcStartCalls = 0;
+  t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+    if (path === "/api/ros/rpc" && init?.method === "POST") {
+      const body = JSON.parse(init.body as string) as { method: string; params: unknown };
+      rpcs.push(body);
+      if (body.method === "app_rc_start") {
+        rcStartCalls += 1;
+        if (rcStartCalls === 1) {
+          await new Promise<void>(resolve => { resolveFirstStart = resolve; });
+        }
+      }
+      return Response.json({ outcome: { dispatch: 1, response: 1, error_code: "NONE" }, result_json: "[\"ok\"]" });
+    }
+    if (path === "/api/ros/tasks") return Response.json({ tasks: [] });
+    if (path === "/api/ros/map") return Response.json({ map: null });
+    if (path === "/api/ros/ops/plan") return Response.json({ active_task_id: "", mode: "idle", drop_zone: { x: 25.0, y: 25.0 }, current_action: null, upcoming_actions: [], planned_path_m: [], pending_review_ids: [], updated_at: 0 });
+    if (path === "/api/setup") return Response.json({ device: null, accountConfigured: true, pinConfigured: true });
+    return Response.json({ available: true, session_enabled: true, state: { connected: true, battery_known: true, battery_fraction: 0.9, evidence: { valid: true, stale: false } }, camera: null, arm: null, calibration: null });
+  });
+  await act(async () => root.render(createElement(App, { session: Promise.resolve({ authenticated: true }) })));
+  await flush();
+
+  // Enable Tank Controls -> first app_rc_start stays in-flight.
+  await act(async () => button("Enable Tank Controls")!.click());
+  assert.equal(rcStartCalls, 1);
+
+  // Disable, re-enable, and press W while the first app_rc_start is still in-flight.
+  await act(async () => button("Exit Tank Controls")!.click());
+  await act(async () => button("Enable Tank Controls")!.click());
+  await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "w", bubbles: true })); });
+
+  // Complete the stale first app_rc_start; teardown runs, then a fresh app_rc_start and app_rc_move run on the same W hold.
+  resolveFirstStart();
+  for (let i = 0; i < 10; i++) await flush();
+  await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keyup", { key: "w", bubbles: true })); });
+  await flush();
+
+  const methods = rpcs.map(r => r.method);
+  assert.equal(rcStartCalls, 2);
+  const secondStartIdx = methods.lastIndexOf("app_rc_start");
+  const moveIdx = methods.indexOf("app_rc_move");
+  assert.ok(moveIdx > secondStartIdx, `expected app_rc_move after second app_rc_start, got: ${methods.join(",")}`);
+});
