@@ -1223,9 +1223,10 @@ class PatrolCollector:
                     rejection=transport_policy(g,eff_allow_towing,self.towing,world_entry=world_entry)
                     mob=mobility_from_suitability(int(getattr(g,'transport_suitability',1)))
                     if rejection:
-                        self.ledger.skip_item(item_key,location,rejection)
+                        if self.ledger.data['items'].get(item_key, {}).get('status') != 'FAILED':
+                            self.ledger.skip_item(item_key,location,rejection)
                         rad = float(max(0.10, 0.5 * max(getattr(g, 'footprint_width_m', 0.16), getattr(g, 'footprint_depth_m', 0.16))))
-                        if rejection != 'OPERATOR_REJECTED':
+                        if rejection not in ('OPERATOR_REJECTED', 'PENDING_OPERATOR_REVIEW'):
                             self._record_world('upsert', x=location[0], y=location[1], radius_m=rad, category=g.category, mobility=mob, relevance='deferred', detail=rejection, track_id=item_key, decision='pending_review', decision_reason=rejection)
                         continue
                     if not (g.grasp_valid and g.reachable_for_grasp): continue
@@ -1262,13 +1263,16 @@ class PatrolCollector:
                         self._record_world('completed', x=self._drop_xy[0], y=self._drop_xy[1], track_id=item_key, category=g.category, mobility=mob, detail='DELIVERED')
                     elif status == 'FAILED':
                         thumb_id = getattr(delivery, 'last_thumbnail_id', '')
+                        rad = float(max(0.10, 0.5 * max(getattr(g, 'footprint_width_m', 0.16), getattr(g, 'footprint_depth_m', 0.16))))
                         if result['status_code'] in ('GRASP_MISS', 'GARMENT_SLIPPED_DURING_TRANSPORT'):
                             self._record_world('review', id=item_key, track_id=item_key, x=location[0], y=location[1],
+                                               radius_m=rad, category=g.category, mobility=mob,
                                                decision='pending_review', reason='LIFT_FAILED_HEAVY', thumbnail_id=thumb_id)
                         else:
                             self._record_world('failed', x=location[0], y=location[1], track_id=item_key, detail=result['status_code'])
                             if not self.ledger.may_attempt(item_key):
                                 self._record_world('review', id=item_key, track_id=item_key, x=location[0], y=location[1],
+                                                   radius_m=rad, category=g.category, mobility=mob,
                                                    decision='pending_review', reason=result['status_code'], thumbnail_id=thumb_id)
                     if result['status_code']=='SAFE_RELEASE_BEFORE_DOCK':
                         self.recharge(delivery)
