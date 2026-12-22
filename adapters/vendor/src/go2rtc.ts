@@ -83,7 +83,7 @@ export class CameraSelector {
     do {
       active = await this.#selected(true);
       if (active === camera) { await this.onSwitched?.(camera); return camera; }
-      await delay(150);
+      await delay(50);
     } while (Date.now() < deadline);
     throw new ServiceHttpError(409, `Camera selection not confirmed: requested ${camera}, active ${active ?? "unknown"}. Gripper needs pickup mode (app_pick_up_enter_exit {flag:2}) with the arm out.`);
   }

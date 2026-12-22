@@ -5,6 +5,7 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
+import math
 import os
 import re
 import socket
@@ -146,7 +147,10 @@ class Gateway(Node):
         self.frames[camera] = (bytes(image.data), deepcopy(meta))
 
     def frame(self, body):
-        checked(body, ('camera',))
+        checked(body, ('camera', 'max_age_s'))
+        max_age_s = body.get('max_age_s', 5.0)
+        if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)) or not math.isfinite(max_age_s) or not 0 < max_age_s <= 3600:
+            raise ApiError(400, 'INVALID_INPUT')
         with self.lock:
             if self.samples.get('session', {}).get('data') is False: raise ApiError(409, 'SESSION_STOPPED')
             current = self.samples.get('camera') or {}
@@ -156,11 +160,13 @@ class Gateway(Node):
             if not frame: raise ApiError(503, 'OBSERVATION_GAP')
             image, meta = frame; e = meta.evidence
             age = time.time() - e.received_at.sec - e.received_at.nanosec/1e9
-            if not 0 <= age <= 5 or not image.startswith(b'\xff\xd8') or not image.endswith(b'\xff\xd9'):
+            if not 0 <= age <= max_age_s or not image.startswith(b'\xff\xd8') or not image.endswith(b'\xff\xd9'):
                 raise ApiError(503, 'OBSERVATION_GAP')
             return image, {'X-Roboclaw-Camera': camera, 'X-Roboclaw-Frame-Id': str(e.sequence),
                 'X-Roboclaw-Camera-Session': str(uuid.UUID(bytes=bytes(e.session_id.uuid))),
-                'X-Roboclaw-Received-At': str(e.received_at.sec*1000+e.received_at.nanosec//1000000)}
+                'X-Roboclaw-Received-At': str(e.received_at.sec*1000+e.received_at.nanosec//1000000),
+                'X-Roboclaw-Frame-Age-Ms': str(int(round(age * 1000))),
+                'X-Roboclaw-Frame-Stale': 'true' if age > 5.0 else 'false'}
 
     def call(self, key, request, timeout):
         client = self.ros_clients[key]

@@ -643,6 +643,10 @@ def test_latest_shared_frames_preserve_identity_and_do_not_acquire(system):
     assert not system['calls']
     with gateway.lock: gateway.frames['front'][1].evidence.received_at.sec -= 10
     assert request('POST','/api/ros/frame',{'camera':'front'}).json()['error']=='OBSERVATION_GAP'
+    held=request('POST','/api/ros/frame',{'camera':'front','max_age_s':30})
+    assert held.status_code==200 and held.content==bytes(image.data)
+    assert held.headers['X-Roboclaw-Frame-Stale']=='true' and int(held.headers['X-Roboclaw-Frame-Age-Ms'])>=9000
+    assert request('POST','/api/ros/frame',{'camera':'front','max_age_s':0}).status_code==400
 
 
 def test_ros_unavailable_reconnect_does_not_replay(system):
