@@ -1,0 +1,85 @@
+# Formal Embodiment Contract for Roborock Saros Z70 (roborock.vacuum.a179)
+# Coordinate convention: ROS REP-103 (x forward, y left, z up), SI units.
+# Transport constants measured live over local LAN TCP 58867 (L01) on 2026-12-22.
+
+embodiment_id: roborock.vacuum.a179
+embodiment_version: "1.0"
+observation_schema: z70.observation.v1
+action_schema: z70.action.v1
+coordinate_convention: REP-103
+
+base:
+  kinematics: differential_drive
+  frame_id: base_link
+  control_axes: [v_x, omega_z]
+  units: [m/s, rad/s]
+  pulse_duration_ms:
+    min: 50
+    nominal: 150
+    max: 250
+  overlap_semantics: non_blocking_replace
+  velocity_limits:
+    stowed:
+      v_x_max_m_s: 0.30
+      omega_z_max_rad_s: 2.60
+    deployed:
+      v_x_max_m_s: 0.12
+      omega_z_max_rad_s: 0.80
+
+arm:
+  mechanical_axes: 5
+  control_mode: discrete_multi_axis_step
+  feedback_mode: estimated
+  urdf_package: z70_description
+  deployment_modes: [stowed, deployed]
+  retry_on_ambiguous_timeout: false
+  max_steps_since_anchor_precision: 40
+
+gripper:
+  type: parallel
+  control_actions: [open, close]
+  feedback_mode: commanded
+  payload_states: [empty, holding, uncertain, unknown]
+
+cameras:
+  mux_group:
+    members: [front, gripper]
+    max_live: 1
+    switchable: true
+    requires_active_preview: true
+    gripper_requires_pickup_mode: true
+    lens_switch_blackout_ms: null  # Pending live WebRTC preview switch measurement
+  front:
+    frame_id: camera_optical_frame
+    resolution: [1600, 1200]
+    mount: chassis
+    camera_info: z70_front_camera_info.yaml
+  gripper:
+    frame_id: gripper_camera_optical_frame
+    resolution: [1600, 896]
+    mount: arm
+    camera_info: z70_gripper_camera_info.yaml
+
+transport:
+  protocol: L01
+  port: 58867
+  measured_rtt_ms:
+    get_status_p50: 53.1
+    get_status_pipelined_5x_total: 103.5
+    app_rc_move_p50: 8.6
+    app_rc_move_p95: 23.7
+    app_rc_stop_ack: 9.3
+    app_arm_move_p50: 16.0
+    app_arm_move_p95: 59.1
+
+runtime:
+  tiers:
+    L0_guard_mux_hz: 20
+    L1_chunk_executor_hz: 10
+    L2_motion_reasoner_hz: 2
+    L3_task_reasoner_mode: event_driven
+  lease_ttl_ms: 500
+  max_chunk_obs_age_ms: 400
+  chunk_horizon_max_steps: 10
+  priority_order: [e_stop, teleop, L1_policy, L2_goal]
+  supervised_mode_transitions: [deploy_arm, stow_arm, enter_pickup, exit_pickup]
