@@ -16,9 +16,10 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from unique_identifier_msgs.msg import UUID
 from z70_interfaces.action import BasePulse, ArmStep, HandStep, ArmOperation
-from z70_interfaces.msg import CommandOutcome, ArmEstimate
+from z70_interfaces.msg import CommandOutcome, ArmEstimate, ActionChunk
 from z70_interfaces.srv import Stop, SetArmAnchor, RawRpc, TaskSession, SetControlSession
 from std_msgs.msg import Bool
+from .chunk_mux import ChunkMux, EmbodimentLimits
 
 ZERO = bytes(16)
 
@@ -265,6 +266,22 @@ class CommandSurfaces:
                 execute_callback=lambda handle, k=kind: self.execute_command(k, handle),
                 goal_callback=lambda goal, k=kind: self.accept_command(k, goal),
                 cancel_callback=self.cancel_command, callback_group=self.command_group))
+        self.chunk_mux = ChunkMux(
+            limits=EmbodimentLimits.from_yaml(getattr(self, 'embodiment_path', None)),
+            dispatch_rpc=self._chunk_dispatch_rpc,
+            is_deployed=lambda: self.estimator.snapshot().get('state') != 'IN_ROBOT',
+            can_dispatch=lambda: self.dispatcher.session_enabled and not self.dispatcher.blocked and not self.dispatcher.stopping,
+            on_reject=lambda reason, _pid: self.diagnostic('chunk_mux', reason, 1),
+        )
+        self.create_subscription(ActionChunk, '/z70/action_chunk', self._on_action_chunk, 10, callback_group=self.command_group)
+        self.chunk_timer = self.create_timer(0.1, self.chunk_mux.step_once, callback_group=self.command_group)
+
+    def _on_action_chunk(self, msg):
+        self.chunk_mux.submit(msg)
+
+    def _chunk_dispatch_rpc(self, method, params, timeout_ms):
+        outcome, _ = self.driver_rpc(method, params, timeout_ms, transport=self.command_transport)
+        return outcome_ok(outcome)
 
     def local_outcome(self, code='NONE', unknown=False, command_id=None):
         # No backend request exists for local rejection. Zero attempt identifies
@@ -339,6 +356,8 @@ class CommandSurfaces:
         return self.local_outcome('DEADLINE' if timed_out else 'CANCELLED', unknown=True)
 
     def priority_stop(self, scope):
+        if hasattr(self, 'chunk_mux'):
+            self.chunk_mux.revoke()
         methods = {1: ['app_rc_stop', 'app_rc_end'], 2: ['app_stop_grasp'],
                    3: ['app_rc_stop', 'app_rc_end', 'app_stop_grasp']}[scope]
         if scope in (1, 3) and getattr(self, 'goto_active', False):

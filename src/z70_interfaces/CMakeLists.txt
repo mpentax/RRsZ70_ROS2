@@ -24,6 +24,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/CommandOutcome.msg"
   "msg/CommandEvent.msg"
   "msg/CalibrationState.msg"
+  "msg/ActionStep.msg"
+  "msg/ActionChunk.msg"
   "srv/SelectCamera.srv"
   "srv/RefreshMap.srv"
   "srv/SetArmAnchor.srv"
