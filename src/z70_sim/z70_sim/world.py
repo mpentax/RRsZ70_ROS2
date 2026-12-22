@@ -170,9 +170,22 @@ class SimWorld:
         self,
         objects: list[dict[str, Any]] | tuple[dict[str, Any], ...] = DEFAULT_OBJECTS,
         map_preset: str = 'apartment',
+        sim_profile: str = 'sim_oracle',
+        switch_blackout_s: float = 0.35,
+        step_loss_prob: float = 0.0,
+        inject_latency: bool = False,
+        rng_seed: int = 0,
     ):
+        if sim_profile not in ('sim_oracle', 'sim_z70', 'sim_stress'):
+            raise ValueError(f'Unknown sim_profile: {sim_profile}')
         self.lock = threading.RLock()
         self.map_preset = map_preset
+        self.sim_profile = sim_profile
+        self.switch_blackout_s = float(switch_blackout_s)
+        self.step_loss_prob = float(step_loss_prob) if sim_profile == 'sim_stress' else 0.0
+        self.inject_latency = bool(inject_latency)
+        self._rng = np.random.default_rng(rng_seed)
+        self._camera_switched_at = -1e9
         self.objects_spec = [dict(o) for o in objects]
         desc_share = Path(get_package_share_directory('z70_description'))
         self.mesh_dir = desc_share / 'meshes/cad'
@@ -485,7 +498,12 @@ class SimWorld:
 
     def _render_on_thread(self, camera: str | None = None) -> tuple[bytes, str, int, int]:
         with self.lock:
-            active = camera or self.camera
+            if self.sim_profile in ('sim_z70', 'sim_stress'):
+                if time.monotonic() - self._camera_switched_at < self.switch_blackout_s:
+                    raise RuntimeError('CAMERA_SWITCH_BLACKOUT')
+                active = self.camera
+            else:
+                active = camera or self.camera
             self._sync_kinematics()
             if active == 'front':
                 if self._renderer_front is None:
@@ -584,6 +602,10 @@ class SimWorld:
             if method == 'app_arm_move':
                 if not isinstance(p, dict) or not isinstance(p.get('m'), list) or len(p['m']) not in (3, 5):
                     return 'vendor_error', -10007
+                if self.inject_latency:
+                    time.sleep(float(self._rng.uniform(0.016, 0.059)))
+                if self.step_loss_prob > 0.0 and float(self._rng.random()) < self.step_loss_prob:
+                    return 'ok', ['ok']
                 m = p['m'][:3]
                 cand = dict(self.joints)
                 for key, sel in zip(('m3', 'm4', 'm5'), m):
@@ -687,7 +709,10 @@ class SimWorld:
                     return 'vendor_error', -10007
                 if flag == 1 and (not self.deployed or self.grab_mode not in (1, 2)):
                     return 'vendor_error', -10002
-                self.camera = 'gripper' if flag == 1 else 'front'
+                next_cam = 'gripper' if flag == 1 else 'front'
+                if next_cam != self.camera:
+                    self._camera_switched_at = time.monotonic()
+                self.camera = next_cam
                 # Firmware switches lens without sending an RPC reply (expected 500ms timeout)
                 return 'timeout', None
             return 'ok', ['ok']
