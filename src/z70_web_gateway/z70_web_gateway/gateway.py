@@ -25,7 +25,7 @@ from sensor_msgs.msg import CompressedImage
 from nav_msgs.msg import OccupancyGrid
 from unique_identifier_msgs.msg import UUID
 from z70_driver.driver import frame_key, urdf_to_app
-from z70_interfaces.msg import RobotState, CameraState, ArmEstimate, CalibrationState, FrameMetadata, GarmentObservations
+from z70_interfaces.msg import RobotState, CameraState, ArmEstimate, CalibrationState, FrameMetadata, GarmentObservations, ActionChunk, ActionStep
 from z70_interfaces.srv import RawRpc, Stop, SelectCamera, SetArmAnchor, SetControlSession
 from z70_driver.commands import LATCHED
 from z70_manipulation.goals import ALL_GOALS, GOAL_CONTEXT_PRIMITIVES, simulate_goal
@@ -105,6 +105,7 @@ class Gateway(Node):
         self.ros_clients = {k: self.create_client(cls, path, callback_group=self.group) for k, cls, path in SERVICES}
         self.pub_world_update = self.create_publisher(String, '/z70/world/update', 10)
         self.pub_ops_control = self.create_publisher(String, '/z70/ops/control', 10)
+        self.pub_action_chunk = self.create_publisher(ActionChunk, '/z70/action_chunk', 10)
         self.subscriptions_owned = [
             self.create_subscription(cls, topic, partial(self.sample, key), LATCHED, callback_group=self.group)
             for key, cls, topic in TOPICS
@@ -464,6 +465,43 @@ class Gateway(Node):
             if reason and not re.fullmatch(r'[A-Za-z0-9 _.-]{1,64}', reason): raise ApiError(400, 'INVALID_INPUT')
             req = SetArmAnchor.Request(anchor={'unknown':0,'stowed':1,'deployed':2}[body['anchor']], observation_reason=reason)
             return 200, self.call('arm/anchor', req, 3), {}
+        if path == '/api/ros/action_chunk':
+            checked(body, ('policy_id', 'lease_id', 'priority', 't_obs_s', 'dt_s', 'steps'), ('policy_id', 'lease_id', 'priority', 'steps'))
+            policy_id, lease_id = body['policy_id'], body['lease_id']
+            priority, steps_in = body['priority'], body['steps']
+            if (not isinstance(policy_id, str) or not policy_id.strip() or len(policy_id) > 64
+                    or not isinstance(lease_id, str) or not lease_id.strip() or len(lease_id) > 64
+                    or not integer(priority, 1, 3)
+                    or not isinstance(steps_in, list) or not 1 <= len(steps_in) <= 10):
+                raise ApiError(400, 'INVALID_INPUT')
+            dt_s = float(body.get('dt_s', 0.1))
+            if not math.isfinite(dt_s) or not 0.02 <= dt_s <= 1.0:
+                raise ApiError(400, 'INVALID_INPUT')
+            t_obs_s = body.get('t_obs_s', time.time())
+            if isinstance(t_obs_s, bool) or not isinstance(t_obs_s, (int, float)) or not math.isfinite(t_obs_s) or t_obs_s <= 0:
+                raise ApiError(400, 'INVALID_INPUT')
+            steps = []
+            for row in steps_in:
+                if not isinstance(row, dict): raise ApiError(400, 'INVALID_INPUT')
+                checked(row, ('has_base', 'v_x', 'omega_z', 'duration_ms', 'has_arm', 'arm_steps', 'gripper'))
+                has_base = bool(row.get('has_base', False))
+                v_x = float(row.get('v_x', 0.0)); omega_z = float(row.get('omega_z', 0.0))
+                dur = int(row.get('duration_ms', 100))
+                if not (math.isfinite(v_x) and math.isfinite(omega_z)) or not 1 <= dur <= 1000:
+                    raise ApiError(400, 'INVALID_INPUT')
+                has_arm = bool(row.get('has_arm', False))
+                arm = list(row.get('arm_steps', [0, 0, 0, 0, 0]))
+                if len(arm) != 5 or any(not integer(v, -10, 10) for v in arm):
+                    raise ApiError(400, 'INVALID_INPUT')
+                gripper = int(row.get('gripper', 0))
+                if gripper not in (-1, 0, 1): raise ApiError(400, 'INVALID_INPUT')
+                steps.append(ActionStep(has_base=has_base, v_x=v_x, omega_z=omega_z, duration_ms=dur,
+                                        has_arm=has_arm, arm_steps=arm, gripper=gripper))
+            msg = ActionChunk(policy_id=policy_id, lease_id=lease_id, priority=priority, dt_s=dt_s, steps=steps)
+            sec = int(t_obs_s); msg.t_obs.sec = sec; msg.t_obs.nanosec = int(round((t_obs_s - sec) * 1e9))
+            msg.header.stamp = self.get_clock().now().to_msg()
+            self.pub_action_chunk.publish(msg)
+            return 200, {'ok': True, 'steps': len(steps)}, {}
         if path == '/api/ros/rpc':
             checked(body, ('method', 'params', 'timeoutMs', 'transport', 'takeover'), ('method', 'params'))
             method_name = body['method']; timeout = body.get('timeoutMs', 12000)

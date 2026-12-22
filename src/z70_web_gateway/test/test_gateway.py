@@ -649,6 +649,17 @@ def test_latest_shared_frames_preserve_identity_and_do_not_acquire(system):
     assert request('POST','/api/ros/frame',{'camera':'front','max_age_s':0}).status_code==400
 
 
+def test_gateway_action_chunk_endpoint_validates_and_publishes(system):
+    request = system['request']
+    bad = request('POST', '/api/ros/action_chunk', {'policy_id': 'teleop', 'lease_id': 'l1', 'priority': 9, 'steps': [{'has_base': True}]})
+    assert bad.status_code == 400
+    ok = request('POST', '/api/ros/action_chunk', {
+        'policy_id': 'teleop', 'lease_id': 'l1', 'priority': 3,
+        'steps': [{'has_base': True, 'v_x': 0.1, 'omega_z': 0.0, 'duration_ms': 100}],
+    })
+    assert ok.status_code == 200 and ok.json() == {'ok': True, 'steps': 1}
+
+
 def test_ros_unavailable_reconnect_does_not_replay(system):
     gateway=system['gateway']; request=system['request']
     missing = gateway.create_client(RawRpc,'/phase4/missing')
