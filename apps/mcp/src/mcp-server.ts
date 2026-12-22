@@ -85,8 +85,9 @@ export class RoboClawMcpClient {
     if (action && payload === undefined) throw new Error("RPC payload is required.");
     if (get && payload !== undefined) throw new Error("Read routes do not accept RPC payloads.");
     if (path === "/api/ros/frame" && payload !== undefined &&
-        (Object.keys(payload).some(key => key !== "camera") ||
-         (payload.camera !== undefined && !CAMERA_NAMES.includes(payload.camera as typeof CAMERA_NAMES[number]))))
+        (Object.keys(payload).some(key => key !== "camera" && key !== "max_age_s") ||
+         (payload.camera !== undefined && !CAMERA_NAMES.includes(payload.camera as typeof CAMERA_NAMES[number])) ||
+         (payload.max_age_s !== undefined && (typeof payload.max_age_s !== "number" || !Number.isFinite(payload.max_age_s) || payload.max_age_s <= 0 || payload.max_age_s > 3600))))
       throw new Error("Invalid camera read payload.");
     const response = await this.transport(new URL(path, this.origin), {
       method: get ? "GET" : "POST",
@@ -125,7 +126,11 @@ export class RoboClawMcpClient {
       const camera = response.headers.get("x-roboclaw-camera");
       const sizeCamera = response.headers.get("x-roboclaw-size-camera");
       const sampleReceivedAt = Number(response.headers.get('x-roboclaw-received-at'));
+      const frameAgeMs = Number(response.headers.get('x-roboclaw-frame-age-ms'));
+      const frameStale = response.headers.get('x-roboclaw-frame-stale');
       const metadata: Record<string, unknown> = { receivedAt: response.headers.has('x-roboclaw-received-at') && Number.isSafeInteger(sampleReceivedAt) && sampleReceivedAt > 0 ? sampleReceivedAt : null,
+        ...(response.headers.has('x-roboclaw-frame-age-ms') && Number.isSafeInteger(frameAgeMs) && frameAgeMs >= 0 ? { frameAgeMs } : {}),
+        ...(frameStale === "true" || frameStale === "false" ? { stale: frameStale === "true" } : {}),
         ...(camera === "front" || camera === "gripper" ? { camera } : {}),
         ...(sizeCamera === "front" || sizeCamera === "gripper" ? { sizeCamera } : {}),
         mimeType: "image/jpeg",
@@ -214,12 +219,16 @@ export function createRoboClawMcp(client: RoboClawMcpClient): McpServer {
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, jsonTool((payload) => client.request("/api/ros/camera/select", 23000, payload)));
   server.registerTool("get_camera_frame", {
-    title: "Get shared camera frame", description: "Read the latest cached JPEG frame and metadata from the active or specified camera.",
-    inputSchema: { camera: z.enum(CAMERA_NAMES).optional() },
+    title: "Get shared camera frame", description: "Read the latest cached JPEG frame and metadata from the active or specified camera. Pass maxAgeS (up to 3600) to read a held context frame from the inactive lens.",
+    inputSchema: { camera: z.enum(CAMERA_NAMES).optional(), maxAgeS: z.number().positive().max(3600).optional() },
     annotations: READONLY,
-  }, async ({ camera }) => {
+  }, async ({ camera, maxAgeS }) => {
     try {
-      const frame = await client.request("/api/ros/frame", 5000, camera === undefined ? {} : { camera });
+      const payload: Record<string, unknown> = {
+        ...(camera === undefined ? {} : { camera }),
+        ...(maxAgeS === undefined ? {} : { max_age_s: maxAgeS }),
+      };
+      const frame = await client.request("/api/ros/frame", 5000, payload);
       if (!Buffer.isBuffer(frame)) throw new Error("No frame.");
       const metadata = client.frameMetadata.get(frame) ?? { receivedAt: Date.now(), mimeType: "image/jpeg" };
       if (process.env.ROBOCLAW_MCP_IMAGE_HANDOFF === "private-file") {

@@ -636,6 +636,7 @@ class Driver(CommandSurfaces, Node):
         self.stop_event = threading.Event()
         self.acquisition_generation = 0
         self.camera_lock = threading.Lock()
+        self.camera_switch_pending = threading.Event()
         self.map_lock = threading.Lock()
         self.sample_lock = threading.RLock()
         self.workers = []
@@ -903,10 +904,13 @@ class Driver(CommandSurfaces, Node):
 
     def camera_loop(self):
         while not self.stop_event.is_set():
+            if self.camera_switch_pending.is_set():
+                self.stop_event.wait(.05)
+                continue
             start = time.monotonic()
             try:
                 with self.camera_lock:
-                    if self.stop_event.is_set(): break
+                    if self.stop_event.is_set() or self.camera_switch_pending.is_set(): continue
                     generation = self.acquisition_generation
                     r = self.request('POST', '/api/camera/frame', json={}, timeout=20)
                     if (self.dispatcher.session_enabled and generation == self.acquisition_generation
@@ -939,9 +943,11 @@ class Driver(CommandSurfaces, Node):
             meta.evidence.valid = False; meta.evidence.reason = 'CALIBRATION_MISMATCH'
             self.diagnostic('camera', 'CALIBRATION_MISMATCH')
         compressed = CompressedImage(header=meta.header, format='jpeg', data=r.content)
-        raw = Image(header=meta.header, height=height, width=width, encoding='bgr8',
-                    step=width*3, data=image.tobytes())
-        self.pub_img[camera].publish(compressed); self.pub_raw[camera].publish(raw)
+        self.pub_img[camera].publish(compressed)
+        if self.pub_raw[camera].get_subscription_count() > 0:
+            raw = Image(header=meta.header, height=height, width=width, encoding='bgr8',
+                        step=width*3, data=image.tobytes())
+            self.pub_raw[camera].publish(raw)
         self.remember('camera', meta, self.pub_metadata[camera])
         state = CameraState(header=meta.header, selected_camera=CAMERAS[camera], selection_confirmed=True,
                             evidence=deepcopy(meta.evidence))
@@ -962,11 +968,15 @@ class Driver(CommandSurfaces, Node):
         if request.camera not in (1,2):
             outcome.error_code = 'INVALID_INPUT'; response.outcome = outcome
             return response
-        # Do not queue indefinitely behind a hung image response.
-        if not self.camera_lock.acquire(timeout=.1):
-            outcome.error_code = 'BUSY'; response.outcome = outcome
-            return response
+        # Yield camera_loop before acquiring so switches don't starve or fail spuriously,
+        # while still staying bounded if an image fetch is genuinely hung.
+        self.camera_switch_pending.set()
+        acquired = False
         try:
+            acquired = self.camera_lock.acquire(timeout=2.0)
+            if not acquired:
+                outcome.error_code = 'BUSY'; response.outcome = outcome
+                return response
             camera = next(k for k,v in CAMERAS.items() if v == request.camera)
             result = self.request('POST', '/api/driver/camera/select', json={'camera':camera}, timeout=19).json()
             if result.get('camera') != camera: raise ValueError('unconfirmed lens')
@@ -984,7 +994,9 @@ class Driver(CommandSurfaces, Node):
         except (requests.RequestException, ValueError):
             outcome.dispatch = 2; outcome.response = 3; outcome.error_code = 'OBSERVATION_GAP'
             self.gap('selection')
-        finally: self.camera_lock.release()
+        finally:
+            if acquired: self.camera_lock.release()
+            self.camera_switch_pending.clear()
         outcome.finished_at = host_time(time.time()); response.outcome = outcome
         return response
 
