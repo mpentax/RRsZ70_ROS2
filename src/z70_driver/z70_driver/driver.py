@@ -666,6 +666,7 @@ class Driver(CommandSurfaces, Node):
         self.create_timer(.25, self.check_stale)
         estimate_default = str(Path(os.environ.get('XDG_DATA_HOME', str(Path.home()/'.local/share')))/'RRsZ70_ROS2/arm-estimate.json')
         self.estimator = ArmEstimator(path=param('arm_estimate_path', estimate_default))
+        self.embodiment_path = param('embodiment_config', str(config_path('embodiment.yaml')))
         self.init_commands()
         self.publish_estimate(self.estimator.snapshot())
         self.start_worker('state', self.state_loop)
