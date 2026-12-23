@@ -183,8 +183,16 @@ class SmolVlaSubprocessAdapter(PolicyAdapter):
         self.inference_ms_history.append(self.last_inference_ms)
         out = []
         for vec in reply['actions']:
-            dq = [float(v) * self.action_scale_rad for v in vec[:5]]
-            out.append({'dq_rad': dq, 'gripper': float(vec[5])})
+            # Canonical 6-D Z70 action vector: [v_x, omega_z, dm3, dm4, dm5, gripper]
+            v_x = float(vec[0])
+            omega_z = float(vec[1])
+            dq = [0.0, 0.0, float(vec[2]) * self.action_scale_rad, float(vec[3]) * self.action_scale_rad, float(vec[4]) * self.action_scale_rad]
+            row: dict[str, Any] = {'dq_rad': dq, 'gripper': float(vec[5])}
+            if abs(v_x) > 0.06 or abs(omega_z) > 0.15:
+                row['v_x'] = v_x if abs(v_x) > 0.06 else 0.0
+                row['omega_z'] = omega_z if abs(omega_z) > 0.15 else 0.0
+                row['duration_ms'] = 120
+            out.append(row)
         return out
 
     def act(self, obs: EmbodimentObs) -> SimpleNamespace | None:
@@ -249,8 +257,13 @@ def evaluate_horizon(
     task_name: str = 'eval',
     initial_held: dict[str, tuple[bytes, float]] | None = None,
     stop_on_success: bool = False,
+    steps_per_inference: int = 1,
 ) -> dict[str, Any]:
-    """Run a PolicyAdapter against SimWorld through L0 ChunkMux and compute horizon metrics."""
+    """Run a PolicyAdapter against SimWorld through L0 ChunkMux and compute horizon metrics.
+
+    Setting steps_per_inference > 1 executes multi-step receding-horizon chunks smoothly
+    without pausing for re-inference between every step.
+    """
     rejected: list[str] = []
     mux = ChunkMux(
         limits=limits or EmbodimentLimits(),
@@ -298,11 +311,14 @@ def evaluate_horizon(
         ok, _ = mux.submit(chunk)
         if not ok:
             continue
-        ran = mux.step_once()
-        if ran:
+        n_exec = max(1, min(int(steps_per_inference), len(chunk.steps)))
+        for sub_i in range(n_exec):
+            ran = mux.step_once()
+            if not ran:
+                break
             executed += 1
             if recorder is not None:
-                s0 = chunk.steps[0]
+                s0 = chunk.steps[sub_i]
                 recorder.record_step(
                     action={
                         'policy_id': chunk.policy_id,
@@ -316,14 +332,16 @@ def evaluate_horizon(
                     },
                     state=obs.robot_state,
                     arm={'state': obs.arm_state},
-                    front_jpeg=obs.front.jpeg,
+                    front_jpeg=obs.front.jpeg if sub_i == 0 else None,
                     front_age_s=obs.front.age_s if math.isfinite(obs.front.age_s) else None,
-                    gripper_jpeg=obs.gripper.jpeg,
+                    gripper_jpeg=obs.gripper.jpeg if sub_i == 0 else None,
                     gripper_age_s=obs.gripper.age_s if math.isfinite(obs.gripper.age_s) else None,
                     outcome={'ok': True},
                 )
             if stop_on_success and progress_fn is not None and float(progress_fn(world)) >= 1.0:
                 break
+        if stop_on_success and progress_fn is not None and float(progress_fn(world)) >= 1.0:
+            break
 
     elapsed = time.monotonic() - t_start
     progress = float(progress_fn(world)) if progress_fn is not None else (1.0 if executed > 0 else 0.0)

@@ -1,5 +1,7 @@
 """Fine-tune SmolVLA's flow-matching action expert on EpisodeRecorder Z70 episodes (MPS/CUDA/CPU).
 
+Canonical 6-D Z70 VLA action space: [v_x, omega_z, dm3, dm4, dm5, gripper].
+Includes visual domain randomization (brightness/contrast/saturation/noise) for sim-to-real transfer.
 Runs inside ~/.venvs/roboclaw-vla/bin/python, isolated from ROS 2.
 """
 import argparse
@@ -10,7 +12,7 @@ import time
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageEnhance
 import torch
 from torch.utils.data import DataLoader, Dataset
 
@@ -18,19 +20,29 @@ from lerobot.policies.factory import make_pre_post_processors
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 
 
-def _load_rgb_tensor(path: Path | None, size: int = 256) -> torch.Tensor:
+def _load_rgb_tensor(path: Path | None, size: int = 256, augment: bool = False) -> torch.Tensor:
     if path is None or not path.is_file():
         return torch.zeros(3, size, size, dtype=torch.float32)
     img = Image.open(path).convert('RGB').resize((size, size), Image.Resampling.BILINEAR)
+    if augment:
+        img = ImageEnhance.Brightness(img).enhance(float(np.random.uniform(0.75, 1.25)))
+        img = ImageEnhance.Contrast(img).enhance(float(np.random.uniform(0.80, 1.20)))
+        img = ImageEnhance.Color(img).enhance(float(np.random.uniform(0.80, 1.20)))
     arr = np.asarray(img, dtype=np.float32) / 255.0
+    if augment:
+        noise = np.random.normal(0.0, 0.015, size=arr.shape).astype(np.float32)
+        arr = np.clip(arr + noise, 0.0, 1.0)
     return torch.from_numpy(arr).permute(2, 0, 1).contiguous()
 
 
 def _action_to_vec6(action: dict[str, Any]) -> list[float]:
+    # [v_x (m/s), omega_z (rad/s), dm3, dm4, dm5, gripper (-1/0/+1)]
     steps = list(action.get('arm_steps') or [0, 0, 0, 0, 0])[:5]
     steps += [0] * (5 - len(steps))
+    v_x = float(action.get('v_x', 0.0)) if action.get('has_base') else 0.0
+    omega_z = float(action.get('omega_z', 0.0)) if action.get('has_base') else 0.0
     gripper = float(action.get('gripper', 0))
-    return [float(s) for s in steps] + [gripper]
+    return [v_x, omega_z, float(steps[2]), float(steps[3]), float(steps[4]), gripper]
 
 
 def _state_to_vec6(arm: dict[str, Any]) -> list[float]:
@@ -48,9 +60,10 @@ def _state_to_vec6(arm: dict[str, Any]) -> list[float]:
 class Z70EpisodeDataset(Dataset):
     """Loads EpisodeRecorder trajectories into SmolVLA (state, images, action_chunk) samples."""
 
-    def __init__(self, dataset_dir: str | Path, chunk_size: int = 50, only_success: bool = True):
+    def __init__(self, dataset_dir: str | Path, chunk_size: int = 50, only_success: bool = True, augment: bool = True):
         self.root = Path(dataset_dir)
         self.chunk_size = int(chunk_size)
+        self.augment = bool(augment)
         self.samples: list[dict[str, Any]] = []
         for ep_dir in sorted(self.root.glob('episode_*')):
             meta_path = ep_dir / 'meta.json'
@@ -64,7 +77,6 @@ class Z70EpisodeDataset(Dataset):
             if not rows:
                 continue
             task = str(meta.get('task') or 'pick up the object')
-            # Carry the held front frame path across the episode
             last_front: Path | None = None
             ep_actions = [_action_to_vec6(r['action']) for r in rows]
             for idx, row in enumerate(rows):
@@ -94,8 +106,8 @@ class Z70EpisodeDataset(Dataset):
             seq = seq + [seq[-1]] * pad_n
         return {
             'observation.state': torch.tensor(s['state'], dtype=torch.float32),
-            'observation.images.camera1': _load_rgb_tensor(s['front_path']),
-            'observation.images.camera2': _load_rgb_tensor(s['gripper_path']),
+            'observation.images.camera1': _load_rgb_tensor(s['front_path'], augment=self.augment),
+            'observation.images.camera2': _load_rgb_tensor(s['gripper_path'], augment=self.augment),
             'observation.images.camera3': torch.zeros(3, 256, 256, dtype=torch.float32),
             'action': torch.tensor(seq, dtype=torch.float32),
             'action_is_pad': torch.tensor(is_pad, dtype=torch.bool),
@@ -108,10 +120,11 @@ def train_smolvla(
     output_dir: str | Path,
     *,
     base_model: str = 'lerobot/smolvla_base',
-    steps: int = 20,
-    batch_size: int = 4,
+    steps: int = 400,
+    batch_size: int = 8,
     lr: float = 1e-4,
     device: str = 'auto',
+    augment: bool = True,
 ) -> dict[str, Any]:
     if device == 'auto':
         device = 'mps' if torch.backends.mps.is_available() else 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -124,7 +137,6 @@ def train_smolvla(
         preprocessor_overrides={'device_processor': {'device': device}},
     )
 
-    # Freeze VLM/vision backbone; train only the flow-matching action expert & projections
     for name, param in policy.named_parameters():
         trainable = any(k in name for k in ('lm_expert', 'action_', 'state_proj'))
         param.requires_grad = trainable
@@ -132,12 +144,13 @@ def train_smolvla(
     n_trainable = sum(p.numel() for p in trainable_params)
     n_total = sum(p.numel() for p in policy.parameters())
 
-    ds = Z70EpisodeDataset(dataset_dir, chunk_size=policy.config.chunk_size, only_success=True)
+    ds = Z70EpisodeDataset(dataset_dir, chunk_size=policy.config.chunk_size, only_success=True, augment=augment)
     if len(ds) == 0:
         raise RuntimeError(f'No successful episodes found in {dataset_dir}')
     loader = DataLoader(ds, batch_size=min(batch_size, len(ds)), shuffle=True, drop_last=False)
 
     opt = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.1)
     policy.train()
     losses: list[float] = []
     step_idx = 0
@@ -151,13 +164,14 @@ def train_smolvla(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
             opt.step()
+            sched.step()
             if device == 'mps':
                 torch.mps.synchronize()
             val = float(loss.detach().cpu().item())
             losses.append(val)
             step_idx += 1
-            if step_idx == 1 or step_idx % 5 == 0 or step_idx == steps:
-                print(f'step {step_idx:03d}/{steps}: loss={val:.4f}', flush=True)
+            if step_idx == 1 or step_idx % 25 == 0 or step_idx == steps:
+                print(f'step {step_idx:03d}/{steps}: loss={val:.4f} lr={sched.get_last_lr()[0]:.2e}', flush=True)
 
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -174,6 +188,7 @@ def train_smolvla(
         'steps': len(losses),
         'loss_start': round(losses[0], 4),
         'loss_end': round(losses[-1], 4),
+        'loss_min': round(min(losses), 4),
         'elapsed_s': round(elapsed, 2),
         'checkpoint_dir': str(out_path),
     }
@@ -184,10 +199,11 @@ def main() -> None:
     parser.add_argument('--dataset', required=True)
     parser.add_argument('--output', required=True)
     parser.add_argument('--base-model', default='lerobot/smolvla_base')
-    parser.add_argument('--steps', type=int, default=20)
-    parser.add_argument('--batch-size', type=int, default=4)
+    parser.add_argument('--steps', type=int, default=400)
+    parser.add_argument('--batch-size', type=int, default=8)
     parser.add_argument('--lr', type=float, default=1e-4)
     parser.add_argument('--device', default='auto')
+    parser.add_argument('--no-augment', action='store_true')
     args = parser.parse_args()
     summary = train_smolvla(
         args.dataset,
@@ -197,6 +213,7 @@ def main() -> None:
         batch_size=args.batch_size,
         lr=args.lr,
         device=args.device,
+        augment=not args.no_augment,
     )
     print(json.dumps(summary, indent=2))
 
