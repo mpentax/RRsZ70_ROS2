@@ -123,7 +123,7 @@ class SmolVlaSubprocessAdapter(PolicyAdapter):
         steps_per_chunk: int = 5,
         action_scale_rad: float = math.radians(5.0),
     ):
-        self.policy_id = f'smolvla:{model}'
+        self.policy_id = f'smolvla:{Path(model).name}'[:64]
         self.lease_id = lease_id
         self.priority = priority
         self.task = task
