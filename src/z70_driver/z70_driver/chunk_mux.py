@@ -63,6 +63,10 @@ class ChunkMux:
         clock=time.monotonic,
         wall_clock=time.time,
         on_reject=None,
+        arm_step_cooldown_s: float = 0.55,
+        grip_cooldown_s: float = 1.5,
+        rc_start_settle_s: float = 0.35,
+        base_step_pacing_scale: float = 0.85,
     ):
         self.limits = limits
         self._dispatch_rpc = dispatch_rpc
@@ -71,12 +75,17 @@ class ChunkMux:
         self._clock = clock
         self._wall_clock = wall_clock
         self._on_reject = on_reject
+        self._arm_step_cooldown_s = float(arm_step_cooldown_s)
+        self._grip_cooldown_s = float(grip_cooldown_s)
+        self._rc_start_settle_s = float(rc_start_settle_s)
+        self._base_step_pacing_scale = float(base_step_pacing_scale)
         self._lock = threading.RLock()
         self._lease: ActiveLease | None = None
         self._pending_steps: list = []
         self._generation = 0
         self._rc_seq = 0
         self._rc_active = False
+        self._next_dispatch_at = 0.0
 
     def _reject(self, reason: str, policy_id: str = '') -> tuple[bool, str]:
         if self._on_reject:
@@ -97,6 +106,7 @@ class ChunkMux:
             self._lease = None
             self._pending_steps.clear()
             self._rc_active = False
+            self._next_dispatch_at = 0.0
 
     def submit(self, chunk) -> tuple[bool, str]:
         """Validate, arbitrate lease, and buffer latest chunk (latest-wins)."""
@@ -153,22 +163,81 @@ class ChunkMux:
         dur = max(self.limits.pulse_min_ms, min(self.limits.pulse_max_ms, int(duration_ms)))
         return vx, wz, dur
 
+    def _exit_rc_if_active(self, gen: int) -> bool:
+        """Cleanly exit Roborock RC drive mode before dispatching arm/grip commands."""
+        with self._lock:
+            if gen != self._generation:
+                return False
+            if not self._rc_active:
+                return True
+            self._rc_active = False
+        self._dispatch_rpc('app_rc_stop', [], 2000)
+        self._dispatch_rpc('app_rc_end', [], 2000)
+        return True
+
     def step_once(self) -> bool:
-        """Pop and execute one step if a valid lease and buffered step exist."""
+        """Pop and execute one hardware-paced step if a valid lease and buffered step exist.
+
+        Enforces Roborock Z70 firmware mode rules:
+        - Base RC and arm/grip modes are mutually exclusive: transitioning RC -> arm/grip
+          automatically sends app_rc_stop + app_rc_end so firmware never locks out arm moves.
+        - Non-blocking cooldown pacing prevents flooding firmware with overlapping arm steps.
+        - app_grip uses vendor-required {'flag': 0}.
+        """
+        now = self._clock()
         with self._lock:
             if not self._can_dispatch():
                 self._pending_steps.clear()
                 return False
-            if self._lease is None or self._clock() >= self._lease.expires_at:
+            if self._lease is None or now >= self._lease.expires_at:
                 self._lease = None
                 self._pending_steps.clear()
                 return False
-            if not self._pending_steps:
+            if not self._pending_steps or now < self._next_dispatch_at:
                 return False
             step = self._pending_steps.pop(0)
             gen = self._generation
 
-        if getattr(step, 'has_base', False):
+        gripper = int(getattr(step, 'gripper', 0))
+        has_arm = bool(getattr(step, 'has_arm', False))
+        vec = [int(x) for x in list(getattr(step, 'arm_steps', [0, 0, 0, 0, 0]))[:5]]
+        vec += [0] * (5 - len(vec))
+        arm_nonzero = has_arm and any(v != 0 for v in vec)
+        has_base = bool(getattr(step, 'has_base', False))
+
+        # Mode priority per step: gripper > arm > base (Z70 firmware cannot execute RC + arm simultaneously).
+        if gripper != 0:
+            if not self._exit_rc_if_active(gen):
+                return False
+            if gripper > 0:
+                self._dispatch_rpc('app_open_gripper', {}, 3000)
+            else:
+                self._dispatch_rpc('app_grip', {'flag': 0}, 3000)
+            with self._lock:
+                self._next_dispatch_at = self._clock() + self._grip_cooldown_s
+            return True
+
+        if arm_nonzero:
+            if not self._exit_rc_if_active(gen):
+                return False
+            # Encode signed steps (+1 -> 1, -1 -> 2, 0 -> 0) for Roborock app_arm_move.
+            # Canonical 5-slot layout is [m1, m2, m3, m4, m5]; 3-slot vendor RPC is [m3, m4, m5].
+            enc = lambda v: 1 if v > 0 else 2 if v < 0 else 0
+            if vec[0] == 0 and vec[1] == 0:
+                payload = {'m': [enc(vec[2]), enc(vec[3]), enc(vec[4])]}
+            else:
+                payload = {'m': [enc(v) for v in vec]}
+            # Non-idempotent: single dispatch, never auto-retry on timeout/error.
+            outcome = self._dispatch_rpc('app_arm_move', payload, 3000)
+            if outcome is not None and not outcome:
+                with self._lock:
+                    self._pending_steps.clear()
+                return False
+            with self._lock:
+                self._next_dispatch_at = self._clock() + self._arm_step_cooldown_s
+            return True
+
+        if has_base:
             vx, wz, dur = self.clamp_base(step.v_x, step.omega_z, step.duration_ms)
             with self._lock:
                 if gen != self._generation:
@@ -182,37 +251,11 @@ class ChunkMux:
                 seq = self._rc_seq
             if need_start:
                 self._dispatch_rpc('app_rc_start', [], 2000)
+                if self._rc_start_settle_s > 0.0:
+                    time.sleep(self._rc_start_settle_s)
             self._dispatch_rpc('app_rc_move', [{'velocity': vx, 'omega': wz, 'duration': dur, 'seqnum': seq}], 2000)
-
-        if getattr(step, 'has_arm', False):
             with self._lock:
-                if gen != self._generation:
-                    return False
-            vec = [int(x) for x in list(getattr(step, 'arm_steps', [0, 0, 0, 0, 0]))[:5]]
-            vec += [0] * (5 - len(vec))
-            # Encode signed steps (+1 -> 1, -1 -> 2, 0 -> 0) for Roborock app_arm_move.
-            # Canonical 5-slot layout is [m1, m2, m3, m4, m5]; 3-slot vendor RPC is [m3, m4, m5].
-            if any(v != 0 for v in vec):
-                enc = lambda v: 1 if v > 0 else 2 if v < 0 else 0
-                if vec[0] == 0 and vec[1] == 0:
-                    payload = {'m': [enc(vec[2]), enc(vec[3]), enc(vec[4])]}
-                else:
-                    payload = {'m': [enc(v) for v in vec]}
-                # Non-idempotent: single dispatch, never auto-retry on timeout/error.
-                outcome = self._dispatch_rpc('app_arm_move', payload, 3000)
-                if outcome is not None and not outcome:
-                    with self._lock:
-                        self._pending_steps.clear()
-                    return False
-
-        gripper = int(getattr(step, 'gripper', 0))
-        if gripper != 0:
-            with self._lock:
-                if gen != self._generation:
-                    return False
-            if gripper > 0:
-                self._dispatch_rpc('app_open_gripper', {}, 3000)
-            else:
-                self._dispatch_rpc('app_grip', {}, 3000)
+                self._next_dispatch_at = self._clock() + (dur / 1000.0) * self._base_step_pacing_scale
+            return True
 
         return True
