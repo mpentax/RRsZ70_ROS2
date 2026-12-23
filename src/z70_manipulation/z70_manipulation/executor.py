@@ -686,7 +686,12 @@ class Executor:
 
     def open_jaws(self):
         """Confirm manual grab mode and dispatch in-place jaw release."""
-        self.command('app_pick_up_enter_exit', {'flag': 1})
+        status = self._status()
+        mode = status.get('grabMode', status.get('grab_mode'))
+        if mode is None and 'common_status' in status:
+            mode = (int(status['common_status']) >> 10) & 3
+        if mode != 1:
+            self.command('app_pick_up_enter_exit', {'flag': 1})
         for _ in range(12):
             self.safety()
             status = self._status()
