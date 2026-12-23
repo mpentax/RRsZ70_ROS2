@@ -265,7 +265,7 @@ class Executor:
                 target = blob
                 plan = planner.approach(blob['position'])
                 self.log('approach', **plan)
-                if abs(plan['bearing_error_deg']) <= 2 and abs(plan['range_error_m']) <= .015:
+                if abs(plan['bearing_error_deg']) <= 2 and abs(plan['range_error_m']) <= .030:
                     blob['bearing_error_deg'] = plan['bearing_error_deg']
                     blob['range_error_m'] = plan['range_error_m']
                     return blob
@@ -277,7 +277,8 @@ class Executor:
                 else:
                     gain = self._forward_gain(.65)
                     velocity = math.copysign(.07, plan['forward'])
-                    ms = min(800, max(120, abs(plan['forward']) / (abs(velocity) * gain) * 1000))
+                    cap_ms = 400 if abs(plan['forward']) < 0.05 else 800
+                    ms = min(cap_ms, max(120, abs(plan['forward']) / (abs(velocity) * gain) * 1000))
                     self.pulse(velocity=velocity, duration=ms)
             raise LookupError('approach did not converge; observations retained')
         finally:

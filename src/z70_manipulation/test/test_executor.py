@@ -328,7 +328,7 @@ def test_approach_reobserves_until_bearing_and_range_converge(fake, tmp_path):
     client = Client(origin, token)
     ex = Executor(client, observer(client), tmp_path / 'approach', sleep=lambda _: None)
     blob = ex.align_front('yellow')
-    assert abs(blob['bearing_error_deg']) <= 2 and abs(blob['range_error_m']) <= .015
+    assert abs(blob['bearing_error_deg']) <= 2 and abs(blob['range_error_m']) <= .030
     pulses = [e[2]['params'] for e in events if e[1] == '/api/v1/rpc' and e[2]['method'] == 'app_rc_move']
     assert all(isinstance(p, list) and len(p) == 1 for p in pulses)
     assert [p[0]['seqnum'] for p in pulses] == list(range(1, len(pulses) + 1))

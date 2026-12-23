@@ -53,10 +53,9 @@ def _solve_joint_targets(world: SimWorld, target_world: np.ndarray) -> tuple[flo
                 world.joints['m3'] = float(m3)
                 world.joints['m4'] = float(m4)
                 try:
-                    T_wh = world._world_hand_pose()
+                    jaw = world._jaw_world()
                 except ValueError:
                     continue
-                jaw = T_wh[:3, :3] @ hand.grasp_reference() + T_wh[:3, 3]
                 d = float(np.linalg.norm(jaw - target_world))
                 if d < best_dist:
                     best_dist = d
@@ -170,7 +169,9 @@ def collect_sim_episodes(
                 c, s = math.cos(-ryaw), math.sin(-ryaw)
                 rel_x = c * dx_w - s * dy_w
                 rel_y = s * dx_w + c * dy_w
-                bearing = math.atan2(rel_y, max(0.05, rel_x))
+                # Align target to the actual calibrated jaw lateral plane (y ~= +0.024 m in sim_z70)
+                jaw_y_ref = -0.012 + float(getattr(world, 'jaw_lateral_offset_m', 0.0))
+                bearing = math.atan2(rel_y - jaw_y_ref, max(0.05, rel_x))
 
                 if abs(bearing) > 0.07:
                     omega = max(-0.6, min(0.6, bearing * 2.5))

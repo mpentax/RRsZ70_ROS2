@@ -181,6 +181,9 @@ class SimWorld:
         self.lock = threading.RLock()
         self.map_preset = map_preset
         self.sim_profile = sim_profile
+        self.enforce_rc_arm_exclusion = sim_profile in ('sim_z70', 'sim_stress')
+        self.jaw_lateral_offset_m = 0.036 if sim_profile in ('sim_z70', 'sim_stress') else 0.0
+        self.rc_active = False
         self.switch_blackout_s = float(switch_blackout_s)
         self.step_loss_prob = float(step_loss_prob) if sim_profile == 'sim_stress' else 0.0
         self.inject_latency = bool(inject_latency)
@@ -593,6 +596,8 @@ class SimWorld:
                 self._sync_kinematics()
                 return 'ok', ['ok']
             if method == 'app_grip':
+                if self.enforce_rc_arm_exclusion and self.rc_active:
+                    return 'ok', ['ok']
                 self.joints['m6'] = 0.0
                 self._try_grasp_nearest()
                 if self.grab_mode == 2:
@@ -602,6 +607,8 @@ class SimWorld:
             if method == 'app_arm_move':
                 if not isinstance(p, dict) or not isinstance(p.get('m'), list) or len(p['m']) not in (3, 5):
                     return 'vendor_error', -10007
+                if self.enforce_rc_arm_exclusion and self.rc_active:
+                    return 'ok', ['ok']
                 if self.inject_latency:
                     time.sleep(float(self._rng.uniform(0.016, 0.059)))
                 if self.step_loss_prob > 0.0 and float(self._rng.random()) < self.step_loss_prob:
@@ -670,6 +677,10 @@ class SimWorld:
                 self._sync_kinematics()
                 return 'ok', ['ok']
             if method in ('app_rc_start', 'app_rc_stop', 'app_rc_end', 'app_stop_grasp', 'app_stop', 'stop_goto_target'):
+                if method == 'app_rc_start':
+                    self.rc_active = True
+                elif method in ('app_rc_end', 'app_stop', 'app_stop_grasp'):
+                    self.rc_active = False
                 if method == 'stop_goto_target':
                     self.robot_state = 3
                 return 'ok', ['ok']
@@ -717,11 +728,24 @@ class SimWorld:
                 return 'timeout', None
             return 'ok', ['ok']
 
+    def _jaw_world(self) -> np.ndarray:
+        """World-frame jaw center, incorporating measured sim_z70 lateral mount offset."""
+        T_wh = self._world_hand_pose()
+        jaw = T_wh[:3, :3] @ hand.grasp_reference() + T_wh[:3, 3]
+        if self.jaw_lateral_offset_m:
+            yaw = float(self.pose[2])
+            jaw = jaw + np.array([
+                -math.sin(yaw) * self.jaw_lateral_offset_m,
+                math.cos(yaw) * self.jaw_lateral_offset_m,
+                0.0,
+            ])
+        return jaw
+
     def _try_grasp_nearest(self) -> None:
         if not self.deployed:
             return
         T_wh = self._world_hand_pose()
-        jaw_world = T_wh[:3, :3] @ hand.grasp_reference() + T_wh[:3, 3]
+        jaw_world = self._jaw_world()
         best_name = None
         best_dist = 0.085
         for obj in self.objects_spec:
