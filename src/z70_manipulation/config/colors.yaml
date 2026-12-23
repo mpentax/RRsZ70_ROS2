@@ -1,5 +1,5 @@
 # OpenCV hue 0..179; saturation rejects neutral floor and grout.
-yellow: {h: [10, 29], s: [110, 255], v: [35, 255], size_m: [0.035, 0.125]}   # live 2026-10-15: warm/shadow facets H12..21; H16 cutoff split the 6.6cm target
+yellow: {h: [10, 34], s: [135, 255], v: [110, 255], size_m: [0.035, 0.125]}  # tuned 2026-12-23 on cool-light dodecahedron (V>=110 rejects wood/wall)
 orange: {h: [5, 15], s: [105, 255], v: [65, 255]}
 green: {h: [39, 85], s: [75, 255], v: [45, 255]}
 blue: {h: [86, 126], s: [85, 255], v: [45, 255]}
