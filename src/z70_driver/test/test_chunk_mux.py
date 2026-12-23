@@ -136,11 +136,11 @@ def test_arm_step_never_retries_on_ambiguous_failure():
 
     mux = ChunkMux(EmbodimentLimits(), fail_arm, lambda: True, clock=clk, wall_clock=clk)
     steps = [
-        make_step(has_base=False, arm=[1, 0, 0, 0, 0]),
-        make_step(has_base=False, arm=[0, 1, 0, 0, 0]),
+        make_step(has_base=False, arm=[0, 0, 1, -1, 0]),
+        make_step(has_base=False, arm=[0, 0, 0, 1, 0]),
     ]
     assert mux.submit(make_chunk(t_obs_s=clk(), steps=steps))[0]
     assert mux.step_once() is False
-    # Failed arm step cleared remaining buffered steps and did NOT retry
-    assert calls == [('app_arm_move', {'m': [1, 0, 0]})]
+    # Failed arm step encoded signed [m3=+1, m4=-1, m5=0] -> vendor [1, 2, 0], cleared remaining steps, and did NOT retry
+    assert calls == [('app_arm_move', {'m': [1, 2, 0]})]
     assert mux.step_once() is False
