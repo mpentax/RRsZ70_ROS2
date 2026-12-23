@@ -221,13 +221,15 @@ def collect_sim_episodes(
 
                 before_m = (world.joints['m3'], world.joints['m4'])
                 world.handle_rpc('app_arm_move', {'m': [s3, s4, 0]})
-                if (world.joints['m3'], world.joints['m4']) == before_m and s3 != 0 and s4 != 0:
-                    world.handle_rpc('app_arm_move', {'m': [s3, 0, 0]})
-                    if (world.joints['m3'], world.joints['m4']) != before_m:
-                        s4 = 0
-                    else:
-                        world.handle_rpc('app_arm_move', {'m': [0, s4, 0]})
-                        s3 = 0
+                if (world.joints['m3'], world.joints['m4']) == before_m:
+                    # Try single-axis or real Z70 [1, 2, 0] (+m3, -m4) reach-guard detour (matches episode_000009)
+                    for alt in ([s3, 2, 0], [s3, 0, 0], [0, s4, 0]):
+                        if alt == [s3, s4, 0] or alt == [0, 0, 0]:
+                            continue
+                        world.handle_rpc('app_arm_move', {'m': alt})
+                        if (world.joints['m3'], world.joints['m4']) != before_m:
+                            s3, s4 = alt[0], alt[1]
+                            break
                 signed = [1 if s_ == 1 else -1 if s_ == 2 else 0 for s_ in (s3, s4, 0)]
                 recorder.record_step(
                     action={'policy_id': 'scripted_expert', 'has_base': False, 'v_x': 0.0, 'omega_z': 0.0,

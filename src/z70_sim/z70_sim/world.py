@@ -258,7 +258,7 @@ class SimWorld:
         arm_yaw_rad = math.radians(self.cal['arm_yaw_deg'])
         R_vendor = hand.rpy([0.0, 0.0, arm_yaw_rad])
         vendor_xy = _xyaxes(R_vendor)
-        vendor_pos = f"{self.cal['arm_origin_x_m']} {self.cal['arm_origin_y_m']} {self.cal['arm_origin_z_m']}"
+        vendor_pos = f"{self.cal['arm_origin_x_m']} {self.cal['arm_origin_y_m'] + self.jaw_lateral_offset_m} {self.cal['arm_origin_z_m']}"
 
         sh = self.cad['shoulder_in_vendor_m']
         sh_pos = f'{sh[0]} {sh[1]} {sh[2]}'
