@@ -1,0 +1,243 @@
+"""Pluggable PolicyAdapter interface, VLA step quantizer, episode replay, and Physical Task Horizon eval."""
+from dataclasses import dataclass, field
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+import time
+from typing import Any, Callable
+
+from z70_driver.chunk_mux import ChunkMux, EmbodimentLimits
+from z70_driver.recorder import EpisodeRecorder
+
+
+@dataclass(frozen=True)
+class CameraSlot:
+    lens: str
+    mode: str  # live | held | switching | missing
+    jpeg: bytes | None
+    age_s: float
+    usable_for: tuple[str, ...]  # ('context',) or ('context', 'servo')
+
+
+@dataclass(frozen=True)
+class EmbodimentObs:
+    t_obs_s: float
+    front: CameraSlot
+    gripper: CameraSlot
+    robot_state: dict[str, Any]
+    arm_state: str
+    joints_deg_est: dict[str, float] = field(default_factory=dict)
+
+
+class PolicyAdapter:
+    """Common interface for frontier VLMs, local/remote VLAs, teleop, and replay."""
+
+    policy_id: str = 'policy'
+    lease_id: str = 'lease-default'
+    priority: int = 2
+
+    def act(self, obs: EmbodimentObs) -> SimpleNamespace | None:
+        raise NotImplementedError
+
+
+class QuantizingVlaAdapter(PolicyAdapter):
+    """Adapts a continuous-action VLA (π1 / π0.5 / SmolVLA) to discrete Z70 ActionChunks.
+
+    Carries forward fractional joint-step residuals across calls so small servo
+    corrections are never lost to quantization deadbands.
+    """
+
+    def __init__(
+        self,
+        policy_id: str,
+        lease_id: str,
+        predict_fn: Callable[[EmbodimentObs], list[dict[str, Any]]],
+        *,
+        priority: int = 2,
+        joint_step_rad: float = math.radians(5.0),
+        dt_s: float = 0.1,
+    ):
+        self.policy_id = policy_id
+        self.lease_id = lease_id
+        self.priority = priority
+        self._predict_fn = predict_fn
+        self._joint_step_rad = float(joint_step_rad)
+        self._dt_s = float(dt_s)
+        self._residual = [0.0] * 5
+
+    def act(self, obs: EmbodimentObs) -> SimpleNamespace | None:
+        raw_steps = self._predict_fn(obs)
+        if not raw_steps:
+            return None
+        steps = []
+        for row in raw_steps[:10]:
+            dq = list(row.get('dq_rad', [0.0] * 5))[:5]
+            dq += [0.0] * (5 - len(dq))
+            arm_steps = [0] * 5
+            for i in range(5):
+                acc = self._residual[i] + float(dq[i])
+                q = int(math.trunc(acc / self._joint_step_rad))
+                q = max(-2, min(2, q))
+                self._residual[i] = acc - q * self._joint_step_rad
+                arm_steps[i] = q
+            g_val = float(row.get('gripper', 0.0))
+            gripper = 1 if g_val > 0.5 else -1 if g_val < -0.5 else 0
+            has_base = 'v_x' in row or 'omega_z' in row
+            steps.append(SimpleNamespace(
+                has_base=has_base,
+                v_x=float(row.get('v_x', 0.0)),
+                omega_z=float(row.get('omega_z', 0.0)),
+                duration_ms=int(row.get('duration_ms', int(round(self._dt_s * 1000)))),
+                has_arm=any(v != 0 for v in arm_steps),
+                arm_steps=arm_steps,
+                gripper=gripper,
+            ))
+        sec = int(obs.t_obs_s)
+        nsec = int(round((obs.t_obs_s - sec) * 1e9))
+        return SimpleNamespace(
+            policy_id=self.policy_id,
+            lease_id=self.lease_id,
+            priority=self.priority,
+            t_obs=SimpleNamespace(sec=sec, nanosec=nsec),
+            dt_s=self._dt_s,
+            steps=steps,
+        )
+
+
+class ReplayPolicyAdapter(PolicyAdapter):
+    """Replays an EpisodeRecorder episode through ChunkMux for sim/hardware conformance."""
+
+    def __init__(self, episode_dir: str | Path, *, lease_id: str = 'replay-lease', priority: int = 2):
+        self.policy_id = 'replay'
+        self.lease_id = lease_id
+        self.priority = priority
+        steps_path = Path(episode_dir) / 'steps.jsonl'
+        self._rows = [json.loads(line) for line in steps_path.read_text().splitlines() if line.strip()]
+        self._cursor = 0
+
+    def act(self, obs: EmbodimentObs) -> SimpleNamespace | None:
+        if self._cursor >= len(self._rows):
+            return None
+        action = self._rows[self._cursor]['action']
+        self._cursor += 1
+        step = SimpleNamespace(
+            has_base=bool(action.get('has_base', 'v_x' in action or 'omega_z' in action)),
+            v_x=float(action.get('v_x', 0.0)),
+            omega_z=float(action.get('omega_z', 0.0)),
+            duration_ms=int(action.get('duration_ms', 100)),
+            has_arm=bool(action.get('has_arm', False)),
+            arm_steps=list(action.get('arm_steps', [0, 0, 0, 0, 0])),
+            gripper=int(action.get('gripper', 0)),
+        )
+        sec = int(obs.t_obs_s)
+        nsec = int(round((obs.t_obs_s - sec) * 1e9))
+        return SimpleNamespace(
+            policy_id=self.policy_id,
+            lease_id=self.lease_id,
+            priority=self.priority,
+            t_obs=SimpleNamespace(sec=sec, nanosec=nsec),
+            dt_s=0.1,
+            steps=[step],
+        )
+
+
+def evaluate_horizon(
+    world,
+    policy: PolicyAdapter,
+    *,
+    max_steps: int = 20,
+    limits: EmbodimentLimits | None = None,
+    progress_fn: Callable[[Any], float] | None = None,
+    human_baseline_s: float = 30.0,
+    recorder: EpisodeRecorder | None = None,
+    task_name: str = 'eval',
+) -> dict[str, Any]:
+    """Run a PolicyAdapter against SimWorld through L0 ChunkMux and compute horizon metrics."""
+    rejected: list[str] = []
+    mux = ChunkMux(
+        limits=limits or EmbodimentLimits(),
+        dispatch_rpc=lambda m, p, _t: world.handle_rpc(m, p)[0] == 'ok',
+        is_deployed=lambda: bool(world.deployed),
+        on_reject=lambda reason, _pid: rejected.append(reason),
+    )
+    if recorder is not None:
+        recorder.start_episode(task_name, backend=world.sim_profile)
+
+    held: dict[str, tuple[bytes, float]] = {}
+    t_start = time.monotonic()
+    executed = 0
+
+    for _ in range(max_steps):
+        now = time.time()
+        try:
+            jpeg, active, _, _ = world.render_jpeg()
+            held[active] = (jpeg, now)
+        except RuntimeError:
+            active = world.camera
+
+        slots = {}
+        for lens in ('front', 'gripper'):
+            if lens in held:
+                data, ts = held[lens]
+                age = max(0.0, now - ts)
+                mode = 'live' if lens == active and age < 0.5 else 'held'
+                usable = ('context', 'servo') if mode == 'live' else ('context',)
+                slots[lens] = CameraSlot(lens=lens, mode=mode, jpeg=data, age_s=age, usable_for=usable)
+            else:
+                slots[lens] = CameraSlot(lens=lens, mode='missing', jpeg=None, age_s=float('inf'), usable_for=())
+
+        obs = EmbodimentObs(
+            t_obs_s=now,
+            front=slots['front'],
+            gripper=slots['gripper'],
+            robot_state=world.status_dict(),
+            arm_state='WORKING_POS' if world.deployed else 'IN_ROBOT',
+            joints_deg_est=dict(world.joints),
+        )
+        chunk = policy.act(obs)
+        if chunk is None:
+            break
+        ok, _ = mux.submit(chunk)
+        if not ok:
+            continue
+        ran = mux.step_once()
+        if ran:
+            executed += 1
+            if recorder is not None:
+                s0 = chunk.steps[0]
+                recorder.record_step(
+                    action={
+                        'policy_id': chunk.policy_id,
+                        'has_base': s0.has_base,
+                        'v_x': s0.v_x,
+                        'omega_z': s0.omega_z,
+                        'duration_ms': s0.duration_ms,
+                        'has_arm': s0.has_arm,
+                        'arm_steps': list(s0.arm_steps),
+                        'gripper': s0.gripper,
+                    },
+                    state=obs.robot_state,
+                    arm={'state': obs.arm_state},
+                    front_jpeg=obs.front.jpeg,
+                    front_age_s=obs.front.age_s if math.isfinite(obs.front.age_s) else None,
+                    gripper_jpeg=obs.gripper.jpeg,
+                    gripper_age_s=obs.gripper.age_s if math.isfinite(obs.gripper.age_s) else None,
+                    outcome={'ok': True},
+                )
+
+    elapsed = time.monotonic() - t_start
+    progress = float(progress_fn(world)) if progress_fn is not None else (1.0 if executed > 0 else 0.0)
+    if recorder is not None:
+        recorder.finish_episode(success=progress >= 0.5, note=f'progress={progress:.2f}')
+
+    return {
+        'profile': world.sim_profile,
+        'policy_id': policy.policy_id,
+        'steps_executed': executed,
+        'chunks_rejected': len(rejected),
+        'elapsed_s': elapsed,
+        'task_progress': progress,
+        'human_baseline_s': float(human_baseline_s),
+        'effective_horizon_s': progress * float(human_baseline_s),
+    }

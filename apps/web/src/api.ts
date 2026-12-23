@@ -188,6 +188,25 @@ export type TaskRequest = { kind: string; goal: Record<string, unknown> };
 export interface RpcInput { method: string; params: unknown; transport?: "local" | "cloud"; timeoutMs?: number }
 export interface RpcOutcome { outcome: { command_id: unknown; dispatch: number; response: number; error_code: string }; result_json: string }
 export const robotRpc = (input: RpcInput) => json<RpcOutcome>("/api/ros/rpc", { body: input, action: true, timeout: (input.timeoutMs ?? 12000) + 18000 });
+export interface ActionStepInput {
+  has_base?: boolean;
+  v_x?: number;
+  omega_z?: number;
+  duration_ms?: number;
+  has_arm?: boolean;
+  arm_steps?: [number, number, number, number, number];
+  gripper?: -1 | 0 | 1;
+}
+export interface ActionChunkInput {
+  policy_id: string;
+  lease_id: string;
+  priority: 1 | 2 | 3;
+  t_obs_s?: number;
+  dt_s?: number;
+  steps: ActionStepInput[];
+}
+export const sendActionChunk = (chunk: ActionChunkInput) =>
+  json<{ ok: boolean; steps: number }>("/api/ros/action_chunk", { body: chunk, action: true, timeout: 2000 });
 export const terminal = (task: Task) => ["succeeded", "failed", "cancelled", "rejected"].includes(task.status);
 export const taskPath = (id: string) => {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) throw new Error("Invalid task ID.");
