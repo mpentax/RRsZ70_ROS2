@@ -25,6 +25,7 @@ mujoco = "*"
 
 [activation.env]
 ROS_AUTOMATIC_DISCOVERY_RANGE = "LOCALHOST"
+RMW_IMPLEMENTATION = "rmw_cyclonedds_cpp"
 
 [tasks]
 pick = { cmd = "bash -c 'source install/setup.bash && export Z70_REPO=\"$PWD\" && exec ros2 run z70_manipulation pick \"$@\"' --", depends-on = ["build"] }
