@@ -234,6 +234,7 @@ class Executor:
                     if not self.deployed and not self.gripped:
                         try:
                             self.command('app_pick_up_enter_exit', {'flag': 0})
+                            self.sleep(1.5)
                         except Exception:
                             pass
 
