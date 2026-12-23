@@ -116,6 +116,7 @@ def test_mode_aware_velocity_and_pulse_clamping():
     assert calls[1][1][0]['duration'] == 250
 
     # Deployed: clamps tightly to 0.12 m/s, 0.80 rad/s, 50 ms min
+    clk.advance(0.3)
     deployed[0] = True
     calls.clear()
     assert mux.submit(make_chunk(t_obs_s=clk(), steps=[make_step(vx=0.5, wz=2.0, dur=10)]))[0]
@@ -134,7 +135,7 @@ def test_arm_step_never_retries_on_ambiguous_failure():
         calls.append((method, params))
         return False if method == 'app_arm_move' else True
 
-    mux = ChunkMux(EmbodimentLimits(), fail_arm, lambda: True, clock=clk, wall_clock=clk)
+    mux = ChunkMux(EmbodimentLimits(), fail_arm, lambda: True, clock=clk, wall_clock=clk, rc_start_settle_s=0.0)
     steps = [
         make_step(has_base=False, arm=[0, 0, 1, -1, 0]),
         make_step(has_base=False, arm=[0, 0, 0, 1, 0]),
@@ -144,3 +145,51 @@ def test_arm_step_never_retries_on_ambiguous_failure():
     # Failed arm step encoded signed [m3=+1, m4=-1, m5=0] -> vendor [1, 2, 0], cleared remaining steps, and did NOT retry
     assert calls == [('app_arm_move', {'m': [1, 2, 0]})]
     assert mux.step_once() is False
+
+
+def test_rc_to_arm_and_grip_exits_rc_and_enforces_cooldown():
+    clk = FakeClock(1000.0)
+    calls = []
+    mux = ChunkMux(
+        EmbodimentLimits(),
+        lambda m, p, t: calls.append((m, p)) or True,
+        lambda: True,
+        clock=clk,
+        wall_clock=clk,
+        arm_step_cooldown_s=0.55,
+        grip_cooldown_s=1.5,
+        rc_start_settle_s=0.0,
+    )
+    steps = [
+        make_step(has_base=True, vx=0.10, dur=100),
+        make_step(has_base=False, arm=[0, 0, 1, 1, 0]),
+        make_step(has_base=False, arm=[0, 0, 1, 0, 0]),
+        make_step(has_base=False, gripper=-1),
+    ]
+    assert mux.submit(make_chunk(t_obs_s=clk(), steps=steps))[0]
+    assert mux.step_once() is True
+    assert [c[0] for c in calls] == ['app_rc_start', 'app_rc_move']
+
+    # Transition RC -> arm automatically exits RC (app_rc_stop + app_rc_end) before app_arm_move
+    clk.advance(0.15)
+    calls.clear()
+    assert mux.step_once() is True
+    assert calls == [('app_rc_stop', []), ('app_rc_end', []), ('app_arm_move', {'m': [1, 1, 0]})]
+
+    # Cooldown prevents 10 Hz flooding of overlapping app_arm_move calls
+    clk.advance(0.10)
+    assert mux.step_once() is False
+
+    # After cooldown elapses (renewing lease), next arm step dispatches cleanly without re-ending RC
+    clk.advance(0.50)
+    assert mux.submit(make_chunk(t_obs_s=clk(), steps=steps[2:]))[0]
+    calls.clear()
+    assert mux.step_once() is True
+    assert calls == [('app_arm_move', {'m': [1, 0, 0]})]
+
+    # Grip step uses vendor-required {'flag': 0}
+    clk.advance(0.60)
+    assert mux.submit(make_chunk(t_obs_s=clk(), steps=[make_step(has_base=False, gripper=-1)]))[0]
+    calls.clear()
+    assert mux.step_once() is True
+    assert calls == [('app_grip', {'flag': 0})]

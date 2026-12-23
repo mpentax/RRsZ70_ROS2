@@ -184,15 +184,26 @@ class SmolVlaSubprocessAdapter(PolicyAdapter):
         out = []
         for vec in reply['actions']:
             # Canonical 6-D Z70 action vector: [v_x, omega_z, dm3, dm4, dm5, gripper]
+            # Enforce single-mode step (gripper > arm > base) matching Z70 firmware mutual exclusion.
             v_x = float(vec[0])
             omega_z = float(vec[1])
             dq = [0.0, 0.0, float(vec[2]) * self.action_scale_rad, float(vec[3]) * self.action_scale_rad, float(vec[4]) * self.action_scale_rad]
-            row: dict[str, Any] = {'dq_rad': dq, 'gripper': float(vec[5])}
-            if abs(v_x) > 0.06 or abs(omega_z) > 0.15:
-                row['v_x'] = v_x if abs(v_x) > 0.06 else 0.0
-                row['omega_z'] = omega_z if abs(omega_z) > 0.15 else 0.0
-                row['duration_ms'] = 120
-            out.append(row)
+            grip = float(vec[5])
+            has_arm_intent = any(abs(q) >= math.radians(2.5) for q in dq)
+            if abs(grip) >= 0.5:
+                out.append({'dq_rad': [0.0] * 5, 'gripper': grip})
+            elif has_arm_intent:
+                out.append({'dq_rad': dq, 'gripper': 0.0})
+            elif abs(v_x) > 0.06 or abs(omega_z) > 0.15:
+                out.append({
+                    'dq_rad': [0.0] * 5,
+                    'gripper': 0.0,
+                    'v_x': v_x if abs(v_x) > 0.06 else 0.0,
+                    'omega_z': omega_z if abs(omega_z) > 0.15 else 0.0,
+                    'duration_ms': 140,
+                })
+            else:
+                out.append({'dq_rad': [0.0] * 5, 'gripper': 0.0})
         return out
 
     def act(self, obs: EmbodimentObs) -> SimpleNamespace | None:
@@ -270,6 +281,10 @@ def evaluate_horizon(
         dispatch_rpc=lambda m, p, _t: world.handle_rpc(m, p)[0] == 'ok',
         is_deployed=lambda: bool(world.deployed),
         on_reject=lambda reason, _pid: rejected.append(reason),
+        arm_step_cooldown_s=0.0,
+        grip_cooldown_s=0.0,
+        rc_start_settle_s=0.0,
+        base_step_pacing_scale=0.0,
     )
     if recorder is not None:
         recorder.start_episode(task_name, backend=world.sim_profile)
