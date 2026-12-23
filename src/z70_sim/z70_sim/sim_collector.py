@@ -17,11 +17,12 @@ from z70_driver.recorder import EpisodeRecorder
 from z70_sim.world import COLOR_RGBA, OBJECT_SIZE_M, SimWorld
 
 ITEM_PROFILES: dict[str, dict[str, Any]] = {
-    'dodecahedron': {'shape': 'cube', 'size': None, 'tow': False},
-    'sock': {'shape': 'box', 'size': (0.025, 0.040, 0.010), 'tow': False},
-    'underwear': {'shape': 'box', 'size': (0.035, 0.045, 0.010), 'tow': False},
-    'shirt': {'shape': 'box', 'size': (0.055, 0.065, 0.014), 'tow': False},
-    'hoodie': {'shape': 'box', 'size': (0.080, 0.095, 0.020), 'tow': True},
+    'dodecahedron': {'shape': 'cube', 'size': None, 'tow': False, 'require_m5_align': False},
+    'sock': {'shape': 'box', 'size': (0.022, 0.068, 0.010), 'tow': False, 'require_m5_align': True},
+    'underwear': {'shape': 'box', 'size': (0.032, 0.058, 0.010), 'tow': False, 'require_m5_align': True},
+    'shirt': {'shape': 'box', 'size': (0.045, 0.088, 0.014), 'tow': False, 'require_m5_align': True},
+    'jeans': {'shape': 'box', 'size': (0.045, 0.115, 0.018), 'tow': True, 'require_m5_align': True},
+    'hoodie': {'shape': 'box', 'size': (0.060, 0.105, 0.022), 'tow': True, 'require_m5_align': True},
 }
 
 
@@ -66,15 +67,43 @@ def _solve_joint_targets(world: SimWorld, target_world: np.ndarray) -> tuple[flo
     return best_pair
 
 
+def _solve_m5_target(world: SimWorld, obj: dict[str, Any], goal_m3: float, goal_m4: float) -> float:
+    """Grid-search reachable m5 (0..150 deg, 10 deg steps) aligning pincher jaws across garment width."""
+    if not obj.get('require_m5_align', False):
+        return 0.0
+    saved = dict(world.joints)
+    best_err = float('inf')
+    best_m5 = float(world.joints['m5'])
+    m5_lo, m5_hi = int(LIMITS['m5'][0]), int(LIMITS['m5'][1])
+    step = int(round(JOINT_STEP_DEG))
+    try:
+        world.joints['m3'] = float(goal_m3)
+        world.joints['m4'] = float(goal_m4)
+        for m5 in range(m5_lo, m5_hi + 1, step):
+            world.joints['m5'] = float(m5)
+            try:
+                T_wh = world._world_hand_pose()
+            except ValueError:
+                continue
+            err = world._jaw_pinch_alignment_deg(obj, T_wh)
+            if err < best_err:
+                best_err = err
+                best_m5 = float(m5)
+    finally:
+        world.joints = saved
+        world._sync_kinematics()
+    return best_m5
+
+
 def collect_sim_episodes(
     output_dir: str | Path,
     *,
     num_episodes: int = 200,
     sim_profile: str = 'sim_z70',
-    categories: tuple[str, ...] = ('dodecahedron', 'sock', 'underwear', 'shirt', 'hoodie'),
+    categories: tuple[str, ...] = ('dodecahedron', 'sock', 'underwear', 'shirt', 'jeans', 'hoodie'),
     camera_mode: str = 'front',
     seed: int = 42,
-    max_steps: int = 42,
+    max_steps: int = 46,
 ) -> dict[str, Any]:
     """Generate randomized scripted-expert pickup & tow episodes in MuJoCo.
 
@@ -96,8 +125,12 @@ def collect_sim_episodes(
 
         tx = float(rng.uniform(0.37, 0.50))
         ty = float(rng.uniform(-0.08, 0.08))
+        obj_yaw = float(rng.uniform(0.0, math.pi)) if prof.get('require_m5_align', False) else 0.0
         half_z = float(prof['size'][2]) if prof['size'] is not None else OBJECT_SIZE_M / 2
-        obj: dict[str, Any] = dict(name='target', color=color, category=cat, x=tx, y=ty, z=half_z)
+        obj: dict[str, Any] = dict(
+            name='target', color=color, category=cat, x=tx, y=ty, z=half_z, yaw=obj_yaw,
+            require_m5_align=bool(prof.get('require_m5_align', False)),
+        )
         if prof['size'] is not None:
             obj['shape'] = 'box'
             obj['size'] = prof['size']
@@ -111,7 +144,8 @@ def collect_sim_episodes(
                 backend=sim_profile,
                 metadata={
                     'category': cat, 'tow': prof['tow'], 'camera_mode': camera_mode,
-                    'target_xy': [round(tx, 4), round(ty, 4)], 'color': color,
+                    'target_xy': [round(tx, 4), round(ty, 4)], 'target_yaw_deg': round(math.degrees(obj_yaw), 1),
+                    'require_m5_align': bool(prof.get('require_m5_align', False)), 'color': color,
                 },
             )
 
@@ -202,10 +236,12 @@ def collect_sim_episodes(
                     continue
 
                 goal_m3, goal_m4 = _solve_joint_targets(world, target_pos)
+                goal_m5 = _solve_m5_target(world, obj, goal_m3, goal_m4)
                 s3 = _step_toward(m3, goal_m3)
                 s4 = _step_toward(m4, goal_m4)
-                if s3 == 0 and s4 == 0:
-                    world.handle_rpc('app_grip', {})
+                s5 = _step_toward(m5, goal_m5)
+                if s3 == 0 and s4 == 0 and s5 == 0:
+                    world.handle_rpc('app_grip', {'flag': 0})
                     grasped = world.gripped_object is not None
                     recorder.record_step(
                         action={'policy_id': 'scripted_expert', 'has_base': False, 'v_x': 0.0, 'omega_z': 0.0,
@@ -219,18 +255,18 @@ def collect_sim_episodes(
                         break
                     continue
 
-                before_m = (world.joints['m3'], world.joints['m4'])
-                world.handle_rpc('app_arm_move', {'m': [s3, s4, 0]})
-                if (world.joints['m3'], world.joints['m4']) == before_m:
-                    # Try single-axis or real Z70 [1, 2, 0] (+m3, -m4) reach-guard detour (matches episode_000009)
-                    for alt in ([s3, 2, 0], [s3, 0, 0], [0, s4, 0]):
-                        if alt == [s3, s4, 0] or alt == [0, 0, 0]:
+                before_m = (world.joints['m3'], world.joints['m4'], world.joints['m5'])
+                world.handle_rpc('app_arm_move', {'m': [s3, s4, s5]})
+                if (world.joints['m3'], world.joints['m4'], world.joints['m5']) == before_m:
+                    # Try single-axis or real Z70 [1, 2, s5] (+m3, -m4) reach-guard detour (matches episode_000009)
+                    for alt in ([s3, 2, s5], [s3, 0, s5], [0, s4, s5], [0, 0, s5]):
+                        if alt == [s3, s4, s5] or alt == [0, 0, 0]:
                             continue
                         world.handle_rpc('app_arm_move', {'m': alt})
-                        if (world.joints['m3'], world.joints['m4']) != before_m:
-                            s3, s4 = alt[0], alt[1]
+                        if (world.joints['m3'], world.joints['m4'], world.joints['m5']) != before_m:
+                            s3, s4, s5 = alt[0], alt[1], alt[2]
                             break
-                signed = [1 if s_ == 1 else -1 if s_ == 2 else 0 for s_ in (s3, s4, 0)]
+                signed = [1 if s_ == 1 else -1 if s_ == 2 else 0 for s_ in (s3, s4, s5)]
                 recorder.record_step(
                     action={'policy_id': 'scripted_expert', 'has_base': False, 'v_x': 0.0, 'omega_z': 0.0,
                             'duration_ms': 100, 'has_arm': True, 'arm_steps': [0, 0, signed[0], signed[1], signed[2]], 'gripper': 0},
