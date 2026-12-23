@@ -1,0 +1,86 @@
+"""Standalone SmolVLA inference worker (runs in ~/.venvs/roboclaw-vla, isolated from ROS).
+
+Protocol: one JSON object per line on stdin -> one JSON object per line on stdout.
+"""
+import argparse
+import base64
+import contextlib
+import io
+import json
+import sys
+import time
+
+import numpy as np
+from PIL import Image
+import torch
+from lerobot.policies.factory import make_pre_post_processors
+from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+
+
+def decode_jpeg_tensor(b64_text: str | None, size: int = 256) -> torch.Tensor:
+    if not b64_text:
+        return torch.zeros(3, size, size, dtype=torch.float32)
+    raw = base64.b64decode(b64_text)
+    img = Image.open(io.BytesIO(raw)).convert('RGB').resize((size, size), Image.Resampling.BILINEAR)
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    return torch.from_numpy(arr).permute(2, 0, 1).contiguous()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description='Standalone SmolVLA JSONL inference worker')
+    parser.add_argument('--model', default='lerobot/smolvla_base')
+    parser.add_argument('--device', default='auto', choices=('auto', 'mps', 'cpu', 'cuda'))
+    args = parser.parse_args()
+
+    if args.device == 'auto':
+        device = 'mps' if torch.backends.mps.is_available() else 'cuda' if torch.cuda.is_available() else 'cpu'
+    else:
+        device = args.device
+
+    proto_out = sys.stdout
+    t_load = time.perf_counter()
+    with contextlib.redirect_stdout(sys.stderr):
+        policy = SmolVLAPolicy.from_pretrained(args.model).to(device).eval()
+        pre, post = make_pre_post_processors(
+            policy.config,
+            pretrained_path=args.model,
+            preprocessor_overrides={'device_processor': {'device': device}},
+        )
+    load_s = time.perf_counter() - t_load
+    proto_out.write(json.dumps({'ready': True, 'model': args.model, 'device': device, 'load_s': round(load_s, 3)}) + '\n')
+    proto_out.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        t0 = time.perf_counter()
+        state_vals = [float(x) for x in (req.get('state') or [0.0] * 6)[:6]]
+        state_vals += [0.0] * (6 - len(state_vals))
+        n_steps = max(1, min(10, int(req.get('steps', 5))))
+        front_t = decode_jpeg_tensor(req.get('front_b64'))
+        grip_t = decode_jpeg_tensor(req.get('gripper_b64'))
+        batch = {
+            'observation.state': torch.tensor(state_vals, dtype=torch.float32),
+            'observation.images.camera1': front_t,
+            'observation.images.camera2': grip_t,
+            'observation.images.camera3': torch.zeros(3, 256, 256, dtype=torch.float32),
+            'task': str(req.get('task') or 'pick up the object'),
+        }
+        inp = pre(batch)
+        with torch.inference_mode():
+            chunk = policy.predict_action_chunk(inp)
+        actions = []
+        for idx in range(min(n_steps, int(chunk.shape[1]))):
+            act = post(chunk[:, idx, :]).squeeze().detach().cpu().tolist()
+            actions.append([float(x) for x in act[:6]])
+        if device == 'mps':
+            torch.mps.synchronize()
+        ms = (time.perf_counter() - t0) * 1000.0
+        sys.stdout.write(json.dumps({'ok': True, 'inference_ms': round(ms, 1), 'actions': actions}) + '\n')
+        sys.stdout.flush()
+
+
+if __name__ == '__main__':
+    main()

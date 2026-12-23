@@ -1,8 +1,11 @@
 """Pluggable PolicyAdapter interface, VLA step quantizer, episode replay, and Physical Task Horizon eval."""
 from dataclasses import dataclass, field
+import base64
 import json
 import math
+import os
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 import time
 from typing import Any, Callable
@@ -103,6 +106,98 @@ class QuantizingVlaAdapter(PolicyAdapter):
             dt_s=self._dt_s,
             steps=steps,
         )
+
+
+class SmolVlaSubprocessAdapter(PolicyAdapter):
+    """Runs smolvla_worker.py in an isolated venv (~/.venvs/roboclaw-vla) and quantizes to Z70 ActionChunks."""
+
+    def __init__(
+        self,
+        task: str,
+        *,
+        python_exe: str | Path = Path.home() / '.venvs/roboclaw-vla/bin/python',
+        model: str = 'lerobot/smolvla_base',
+        device: str = 'auto',
+        lease_id: str = 'smolvla-lease',
+        priority: int = 2,
+        steps_per_chunk: int = 5,
+        action_scale_rad: float = 0.25,
+    ):
+        self.policy_id = f'smolvla:{model}'
+        self.lease_id = lease_id
+        self.priority = priority
+        self.task = task
+        self.steps_per_chunk = steps_per_chunk
+        self.action_scale_rad = float(action_scale_rad)
+        self.last_inference_ms: float | None = None
+        self.inference_ms_history: list[float] = []
+        worker_script = Path(__file__).resolve().parent / 'smolvla_worker.py'
+        worker_env = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}
+        self._proc = subprocess.Popen(
+            [str(python_exe), str(worker_script), '--model', model, '--device', device],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=worker_env,
+        )
+        assert self._proc.stdout is not None
+        ready_line = self._proc.stdout.readline()
+        if not ready_line:
+            err = self._proc.stderr.read() if self._proc.stderr else ''
+            raise RuntimeError(f'smolvla_worker failed to start: {err[-500:]}')
+        self.ready_info = json.loads(ready_line)
+        self._quantizer = QuantizingVlaAdapter(
+            self.policy_id,
+            self.lease_id,
+            self._predict,
+            priority=priority,
+        )
+
+    def _predict(self, obs: EmbodimentObs) -> list[dict[str, Any]]:
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        joints = obs.joints_deg_est or {}
+        state = [
+            math.radians(float(joints.get('m1', 0.0))),
+            math.radians(float(joints.get('m2', 0.0))),
+            math.radians(float(joints.get('m3', 0.0))),
+            math.radians(float(joints.get('m4', 0.0))),
+            math.radians(float(joints.get('m5', 0.0))),
+            float(joints.get('m6', 0.0)),
+        ]
+        req = {
+            'task': self.task,
+            'state': state,
+            'steps': self.steps_per_chunk,
+            'front_b64': base64.b64encode(obs.front.jpeg).decode('ascii') if obs.front.jpeg else None,
+            'gripper_b64': base64.b64encode(obs.gripper.jpeg).decode('ascii') if obs.gripper.jpeg else None,
+        }
+        self._proc.stdin.write(json.dumps(req) + '\n')
+        self._proc.stdin.flush()
+        reply_line = self._proc.stdout.readline()
+        if not reply_line:
+            raise RuntimeError('smolvla_worker exited unexpectedly')
+        reply = json.loads(reply_line)
+        self.last_inference_ms = float(reply['inference_ms'])
+        self.inference_ms_history.append(self.last_inference_ms)
+        out = []
+        for vec in reply['actions']:
+            dq = [float(v) * self.action_scale_rad for v in vec[:5]]
+            out.append({'dq_rad': dq, 'gripper': float(vec[5])})
+        return out
+
+    def act(self, obs: EmbodimentObs) -> SimpleNamespace | None:
+        return self._quantizer.act(obs)
+
+    def close(self) -> None:
+        if self._proc.poll() is None:
+            if self._proc.stdin:
+                self._proc.stdin.close()
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
 
 
 class ReplayPolicyAdapter(PolicyAdapter):
