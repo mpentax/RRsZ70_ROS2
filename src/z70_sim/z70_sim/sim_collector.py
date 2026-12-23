@@ -41,9 +41,13 @@ def _solve_joint_targets(world: SimWorld, target_world: np.ndarray) -> tuple[flo
     saved = dict(world.joints)
     m3_lo, m3_hi = int(LIMITS['m3'][0]), int(LIMITS['m3'][1])
     m4_lo, m4_hi = int(LIMITS['m4'][0]), int(LIMITS['m4'][1])
+    m3_cur, m4_cur = int(round(world.joints['m3'])), int(round(world.joints['m4']))
+    step = int(round(JOINT_STEP_DEG))
+    m3_vals = sorted(set([m3_lo, m3_hi] + [v for v in range(m3_lo, m3_hi + 1) if (v - m3_cur) % step == 0]))
+    m4_vals = sorted(set([m4_lo, m4_hi] + [v for v in range(m4_lo, m4_hi + 1) if (v - m4_cur) % step == 0]))
     try:
-        for m3 in range(m3_lo, m3_hi + 1, 5):
-            for m4 in range(m4_lo, m4_hi + 1, 5):
+        for m3 in m3_vals:
+            for m4 in m4_vals:
                 if vendor_forward(m3, m4)[1][0] > 0.367:
                     continue
                 world.joints['m3'] = float(m3)
@@ -69,10 +73,16 @@ def collect_sim_episodes(
     num_episodes: int = 200,
     sim_profile: str = 'sim_z70',
     categories: tuple[str, ...] = ('dodecahedron', 'sock', 'underwear', 'shirt', 'hoodie'),
+    camera_mode: str = 'front',
     seed: int = 42,
-    max_steps: int = 30,
+    max_steps: int = 42,
 ) -> dict[str, Any]:
-    """Generate randomized scripted-expert pickup & tow episodes in MuJoCo."""
+    """Generate randomized scripted-expert pickup & tow episodes in MuJoCo.
+
+    Calibrated to real Z70 hardware (episode_000009): grasp sweet spot at
+    x ~= 0.427 m (m3 ~= 250 deg, m4 ~= 105 deg) with front camera active so
+    both arm/jaws and target stay visible without camera-switch latency.
+    """
     rng = np.random.default_rng(seed)
     colors = list(COLOR_RGBA.keys())
     recorder = EpisodeRecorder(output_dir)
@@ -85,7 +95,7 @@ def collect_sim_episodes(
         prof = ITEM_PROFILES[cat]
         color = colors[ep_idx % len(colors)]
 
-        tx = float(rng.uniform(0.24, 0.35))
+        tx = float(rng.uniform(0.37, 0.50))
         ty = float(rng.uniform(-0.08, 0.08))
         half_z = float(prof['size'][2]) if prof['size'] is not None else OBJECT_SIZE_M / 2
         obj: dict[str, Any] = dict(name='target', color=color, category=cat, x=tx, y=ty, z=half_z)
@@ -100,7 +110,10 @@ def collect_sim_episodes(
             recorder.start_episode(
                 task,
                 backend=sim_profile,
-                metadata={'category': cat, 'tow': prof['tow'], 'target_xy': [round(tx, 4), round(ty, 4)], 'color': color},
+                metadata={
+                    'category': cat, 'tow': prof['tow'], 'camera_mode': camera_mode,
+                    'target_xy': [round(tx, 4), round(ty, 4)], 'color': color,
+                },
             )
 
             front_jpeg, _, _, _ = world.render_jpeg()
@@ -108,7 +121,8 @@ def collect_sim_episodes(
 
             world.handle_rpc('app_pick_up_enter_exit', {'flag': 2})
             world.handle_rpc('app_arm_out_compartment', [])
-            world.handle_rpc('app_change_camera', {'flag': 1})
+            if camera_mode == 'gripper':
+                world.handle_rpc('app_change_camera', {'flag': 1})
 
             grasped = False
             towed = False
@@ -116,8 +130,16 @@ def collect_sim_episodes(
             seq = 1
 
             for step_i in range(max_steps):
-                grip_jpeg, _, _, _ = world.render_jpeg()
-                front_age_s += 0.1
+                if camera_mode == 'front':
+                    front_jpeg, _, _, _ = world.render_jpeg()
+                    grip_jpeg = None
+                    f_age = 0.0
+                    g_age = None
+                else:
+                    grip_jpeg, _, _, _ = world.render_jpeg()
+                    front_age_s += 0.1
+                    f_age = round(front_age_s, 3)
+                    g_age = 0.0
                 m3 = float(world.joints['m3'])
                 m4 = float(world.joints['m4'])
                 m5 = float(world.joints['m5'])
@@ -134,8 +156,8 @@ def collect_sim_episodes(
                         action={'policy_id': 'scripted_expert', 'has_base': True, 'v_x': vx, 'omega_z': 0.0,
                                 'duration_ms': 150, 'has_arm': False, 'arm_steps': [0, 0, 0, 0, 0], 'gripper': 0},
                         state=world.status_dict(), arm=arm_obs,
-                        front_jpeg=front_jpeg if step_i == 0 else None, front_age_s=round(front_age_s, 3),
-                        gripper_jpeg=grip_jpeg, gripper_age_s=0.0, outcome={'ok': True, 'towed': towed},
+                        front_jpeg=front_jpeg if (camera_mode == 'front' or step_i == 0) else None, front_age_s=f_age,
+                        gripper_jpeg=grip_jpeg, gripper_age_s=g_age, outcome={'ok': True, 'towed': towed},
                     )
                     total_steps += 1
                     if towed:
@@ -158,8 +180,22 @@ def collect_sim_episodes(
                         action={'policy_id': 'scripted_expert', 'has_base': True, 'v_x': 0.0, 'omega_z': round(omega, 4),
                                 'duration_ms': 120, 'has_arm': False, 'arm_steps': [0, 0, 0, 0, 0], 'gripper': 0},
                         state=world.status_dict(), arm=arm_obs,
-                        front_jpeg=front_jpeg if step_i == 0 else None, front_age_s=round(front_age_s, 3),
-                        gripper_jpeg=grip_jpeg, gripper_age_s=0.0, outcome={'ok': True},
+                        front_jpeg=front_jpeg if (camera_mode == 'front' or step_i == 0) else None, front_age_s=f_age,
+                        gripper_jpeg=grip_jpeg, gripper_age_s=g_age, outcome={'ok': True},
+                    )
+                    total_steps += 1
+                    continue
+
+                if rel_x > 0.445 or rel_x < 0.395:
+                    vx = 0.10 if rel_x > 0.445 else -0.10
+                    world.handle_rpc('app_rc_move', [{'velocity': vx, 'omega': 0.0, 'duration': 150, 'seqnum': seq}])
+                    seq += 1
+                    recorder.record_step(
+                        action={'policy_id': 'scripted_expert', 'has_base': True, 'v_x': vx, 'omega_z': 0.0,
+                                'duration_ms': 150, 'has_arm': False, 'arm_steps': [0, 0, 0, 0, 0], 'gripper': 0},
+                        state=world.status_dict(), arm=arm_obs,
+                        front_jpeg=front_jpeg if (camera_mode == 'front' or step_i == 0) else None, front_age_s=f_age,
+                        gripper_jpeg=grip_jpeg, gripper_age_s=g_age, outcome={'ok': True},
                     )
                     total_steps += 1
                     continue
@@ -174,22 +210,30 @@ def collect_sim_episodes(
                         action={'policy_id': 'scripted_expert', 'has_base': False, 'v_x': 0.0, 'omega_z': 0.0,
                                 'duration_ms': 100, 'has_arm': False, 'arm_steps': [0, 0, 0, 0, 0], 'gripper': -1},
                         state=world.status_dict(), arm=arm_obs,
-                        front_jpeg=front_jpeg if step_i == 0 else None, front_age_s=round(front_age_s, 3),
-                        gripper_jpeg=grip_jpeg, gripper_age_s=0.0, outcome={'ok': True, 'grasped': grasped},
+                        front_jpeg=front_jpeg if (camera_mode == 'front' or step_i == 0) else None, front_age_s=f_age,
+                        gripper_jpeg=grip_jpeg, gripper_age_s=g_age, outcome={'ok': True, 'grasped': grasped},
                     )
                     total_steps += 1
                     if not prof['tow'] or not grasped:
                         break
                     continue
 
+                before_m = (world.joints['m3'], world.joints['m4'])
                 world.handle_rpc('app_arm_move', {'m': [s3, s4, 0]})
+                if (world.joints['m3'], world.joints['m4']) == before_m and s3 != 0 and s4 != 0:
+                    world.handle_rpc('app_arm_move', {'m': [s3, 0, 0]})
+                    if (world.joints['m3'], world.joints['m4']) != before_m:
+                        s4 = 0
+                    else:
+                        world.handle_rpc('app_arm_move', {'m': [0, s4, 0]})
+                        s3 = 0
                 signed = [1 if s_ == 1 else -1 if s_ == 2 else 0 for s_ in (s3, s4, 0)]
                 recorder.record_step(
                     action={'policy_id': 'scripted_expert', 'has_base': False, 'v_x': 0.0, 'omega_z': 0.0,
                             'duration_ms': 100, 'has_arm': True, 'arm_steps': [0, 0, signed[0], signed[1], signed[2]], 'gripper': 0},
                     state=world.status_dict(), arm=arm_obs,
-                    front_jpeg=front_jpeg if step_i == 0 else None, front_age_s=round(front_age_s, 3),
-                    gripper_jpeg=grip_jpeg, gripper_age_s=0.0, outcome={'ok': True},
+                    front_jpeg=front_jpeg if (camera_mode == 'front' or step_i == 0) else None, front_age_s=f_age,
+                    gripper_jpeg=grip_jpeg, gripper_age_s=g_age, outcome={'ok': True},
                 )
                 total_steps += 1
 
