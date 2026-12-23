@@ -189,9 +189,16 @@ class ChunkMux:
                 if gen != self._generation:
                     return False
             vec = [int(x) for x in list(getattr(step, 'arm_steps', [0, 0, 0, 0, 0]))[:5]]
-            # Non-idempotent: single dispatch, never auto-retry on timeout/error.
+            vec += [0] * (5 - len(vec))
+            # Encode signed steps (+1 -> 1, -1 -> 2, 0 -> 0) for Roborock app_arm_move.
+            # Canonical 5-slot layout is [m1, m2, m3, m4, m5]; 3-slot vendor RPC is [m3, m4, m5].
             if any(v != 0 for v in vec):
-                payload = {'m': vec[:3]} if all(v == 0 for v in vec[3:]) else {'m': vec}
+                enc = lambda v: 1 if v > 0 else 2 if v < 0 else 0
+                if vec[0] == 0 and vec[1] == 0:
+                    payload = {'m': [enc(vec[2]), enc(vec[3]), enc(vec[4])]}
+                else:
+                    payload = {'m': [enc(v) for v in vec]}
+                # Non-idempotent: single dispatch, never auto-retry on timeout/error.
                 outcome = self._dispatch_rpc('app_arm_move', payload, 3000)
                 if outcome is not None and not outcome:
                     with self._lock:

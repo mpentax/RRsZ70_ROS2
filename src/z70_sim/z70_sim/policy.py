@@ -121,7 +121,7 @@ class SmolVlaSubprocessAdapter(PolicyAdapter):
         lease_id: str = 'smolvla-lease',
         priority: int = 2,
         steps_per_chunk: int = 5,
-        action_scale_rad: float = 0.25,
+        action_scale_rad: float = math.radians(5.0),
     ):
         self.policy_id = f'smolvla:{model}'
         self.lease_id = lease_id
