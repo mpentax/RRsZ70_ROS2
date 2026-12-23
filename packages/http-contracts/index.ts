@@ -3,7 +3,7 @@ export const CAMERA_NAMES = ["front", "left", "right", "back", "gripper", "depth
 const ID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const THUMB_ID = "[A-Za-z0-9_-]{1,64}";
 const GET = new RegExp(`^/api/ros/(state|map|goals|ops/plan|world/thumbnail/${THUMB_ID}|tasks(?:/${ID})?)$`);
-const POST = new RegExp(`^/api/ros/(frame|stop|control/session|rpc|camera/select|arm/anchor|goals/validate|world/update|ops/control|tasks(?:/${ID}/cancel)?)$`);
+const POST = new RegExp(`^/api/ros/(frame|stop|control/session|rpc|action_chunk|camera/select|arm/anchor|goals/validate|world/update|ops/control|tasks(?:/${ID}/cancel)?)$`);
 export function rosRoute(method: string, path: string): boolean {
   return (method === "GET" ? GET : method === "POST" ? POST : /$a/).test(path);
 }
