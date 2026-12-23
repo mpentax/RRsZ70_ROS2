@@ -418,7 +418,11 @@ class SimWorld:
             self.joints = dict(POSES['IN_ROBOT'])
             self.pose = [0.0, 0.0, 0.0]
             for obj in self.objects_spec:
-                self._set_object_pose(obj['name'], [obj['x'], obj['y'], obj.get('z', self._object_half_z(obj))])
+                self._set_object_pose(
+                    obj['name'],
+                    [obj['x'], obj['y'], obj.get('z', self._object_half_z(obj))],
+                    yaw=float(obj.get('yaw', 0.0)),
+                )
             self._sync_kinematics()
 
     def _joint_qpos_adr(self, name: str) -> int:
@@ -741,6 +745,24 @@ class SimWorld:
             ])
         return jaw
 
+    def _jaw_pinch_alignment_deg(self, obj: dict[str, Any], T_wh: np.ndarray) -> float:
+        """Angle (0..90 deg) between jaw closing axis and an object's narrow pinch axis in XY."""
+        jaw_vec = T_wh[:3, :3] @ np.array([0.0, 1.0, 0.0])
+        jaw_xy = jaw_vec[:2]
+        n_j = float(np.linalg.norm(jaw_xy))
+        if n_j < 1e-6:
+            return 0.0
+        jaw_xy = jaw_xy / n_j
+        adr = self._joint_qpos_adr(f"joint_obj_{obj['name']}")
+        qw, qx, qy, qz = self.data.qpos[adr + 3 : adr + 7]
+        obj_yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+        sx, sy = (obj.get('size') or (0.03, 0.03, 0.01))[:2]
+        # Narrow pinch axis is X when sy >= sx (elongated along Y), else Y.
+        pinch_yaw = obj_yaw if sy >= sx else obj_yaw + math.pi * 0.5
+        pinch_xy = np.array([math.cos(pinch_yaw), math.sin(pinch_yaw)])
+        cos_a = min(1.0, abs(float(np.dot(jaw_xy, pinch_xy))))
+        return math.degrees(math.acos(cos_a))
+
     def _try_grasp_nearest(self) -> None:
         if not self.deployed:
             return
@@ -752,6 +774,10 @@ class SimWorld:
             pos = self._get_object_pos(obj['name'])
             dist = float(np.linalg.norm(pos - jaw_world))
             if dist < best_dist:
+                if obj.get('require_m5_align', False):
+                    err_deg = self._jaw_pinch_alignment_deg(obj, T_wh)
+                    if err_deg > float(obj.get('m5_align_tol_deg', 28.0)):
+                        continue
                 best_dist = dist
                 best_name = obj['name']
         if best_name is not None:
