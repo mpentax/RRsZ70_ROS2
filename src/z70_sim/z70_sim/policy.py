@@ -164,7 +164,7 @@ class SmolVlaSubprocessAdapter(PolicyAdapter):
             math.radians(float(joints.get('m3', 0.0))),
             math.radians(float(joints.get('m4', 0.0))),
             math.radians(float(joints.get('m5', 0.0))),
-            float(joints.get('m6', 0.0)),
+            float(joints.get('m6', 0.0)) / 90.0,
         ]
         req = {
             'task': self.task,
@@ -247,6 +247,8 @@ def evaluate_horizon(
     human_baseline_s: float = 30.0,
     recorder: EpisodeRecorder | None = None,
     task_name: str = 'eval',
+    initial_held: dict[str, tuple[bytes, float]] | None = None,
+    stop_on_success: bool = False,
 ) -> dict[str, Any]:
     """Run a PolicyAdapter against SimWorld through L0 ChunkMux and compute horizon metrics."""
     rejected: list[str] = []
@@ -259,7 +261,7 @@ def evaluate_horizon(
     if recorder is not None:
         recorder.start_episode(task_name, backend=world.sim_profile)
 
-    held: dict[str, tuple[bytes, float]] = {}
+    held: dict[str, tuple[bytes, float]] = dict(initial_held) if initial_held else {}
     t_start = time.monotonic()
     executed = 0
 
@@ -320,6 +322,8 @@ def evaluate_horizon(
                     gripper_age_s=obs.gripper.age_s if math.isfinite(obs.gripper.age_s) else None,
                     outcome={'ok': True},
                 )
+            if stop_on_success and progress_fn is not None and float(progress_fn(world)) >= 1.0:
+                break
 
     elapsed = time.monotonic() - t_start
     progress = float(progress_fn(world)) if progress_fn is not None else (1.0 if executed > 0 else 0.0)
