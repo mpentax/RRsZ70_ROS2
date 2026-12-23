@@ -302,7 +302,7 @@ class Executor:
             common = int(status.get('common_status', 0))
             action_bits = (common >> 6) & 15
             grab_mode = (common >> 10) & 3
-            if (common & 256) or (action_bits in (1, 2, 3, 4) and grab_mode in (1, 2)):
+            if action_bits in (2, 3) and grab_mode in (1, 2):
                 self.deployed = True
                 break
             if i == 16 and action_bits == 0:
