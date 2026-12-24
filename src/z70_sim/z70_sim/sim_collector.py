@@ -55,7 +55,8 @@ def _solve_joint_targets(world: SimWorld, target_world: np.ndarray) -> tuple[flo
                     jaw = world._jaw_world()
                 except ValueError:
                     continue
-                d = float(np.linalg.norm(jaw - target_world))
+                diff = jaw - target_world
+                d = float(math.sqrt(diff[0] ** 2 + diff[1] ** 2 + (2.0 * diff[2]) ** 2))
                 if d < best_dist:
                     best_dist = d
                     best_pair = (float(m3), float(m4))
