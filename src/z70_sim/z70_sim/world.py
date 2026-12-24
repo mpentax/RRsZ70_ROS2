@@ -246,12 +246,12 @@ class SimWorld:
 
         C_grip, R_grip_mount = planner.CAD_MOUNT
         if self.sim_profile in ('sim_z70', 'sim_stress'):
-            # Apply ChArUco-calibrated pincher mount orientation (mount_calibration.yaml)
-            # and effective +5.5mm elbow->optical-center radius from 20261015T080103Z-pincher-intrinsics-arm.
-            C_grip = C_grip + np.array([0.0055, 0.0, 0.0])
+            # Center gripper lens symmetrically between jaw_left/jaw_right (y=0) slightly behind jaw roots (x=0.032)
+            # and apply calibrated mount orientation + downward pitch matching real Z70 WORKING_POS gripper view.
+            C_grip = np.array([0.032, 0.0, float(C_grip[2])])
             R_grip_mount = R_grip_mount + np.array([
                 math.radians(float(self.cal.get('gripper_roll_deg', 0.0))),
-                math.radians(float(self.cal.get('gripper_pitch_down_deg', 0.0))),
+                math.radians(float(self.cal.get('gripper_pitch_down_deg', 0.0)) + 6.0),
                 math.radians(float(self.cal.get('gripper_yaw_deg', 0.0))),
             ])
         R_grip_opt = hand.rpy(R_grip_mount) @ np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
@@ -846,6 +846,9 @@ class SimWorld:
                 if obj.get('require_m5_align', False):
                     err_deg = self._jaw_pinch_alignment_deg(obj, T_wh)
                     if err_deg > float(obj.get('m5_align_tol_deg', 28.0)):
+                        continue
+                    sz = float((obj.get('size') or (0.03, 0.03, 0.01))[2])
+                    if abs(float(jaw_world[2]) - float(pos[2])) > max(0.022, sz * 1.6):
                         continue
                 best_dist = dist
                 best_name = obj['name']
