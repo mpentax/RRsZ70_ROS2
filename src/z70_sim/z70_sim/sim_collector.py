@@ -18,11 +18,9 @@ from z70_sim.world import COLOR_RGBA, OBJECT_SIZE_M, SimWorld
 
 ITEM_PROFILES: dict[str, dict[str, Any]] = {
     'dodecahedron': {'shape': 'cube', 'size': None, 'tow': False, 'require_m5_align': False},
-    'sock': {'shape': 'box', 'size': (0.022, 0.068, 0.010), 'tow': False, 'require_m5_align': True},
-    'underwear': {'shape': 'box', 'size': (0.032, 0.058, 0.010), 'tow': False, 'require_m5_align': True},
-    'shirt': {'shape': 'box', 'size': (0.045, 0.088, 0.014), 'tow': False, 'require_m5_align': True},
-    'jeans': {'shape': 'box', 'size': (0.045, 0.115, 0.018), 'tow': True, 'require_m5_align': True},
-    'hoodie': {'shape': 'box', 'size': (0.060, 0.105, 0.022), 'tow': True, 'require_m5_align': True},
+    # Generic cloth across continuous size/weight ranges: small light cloth (lift) -> large heavy cloth (grasp & tow)
+    'cloth_light': {'shape': 'cloth', 'size_range': ((0.020, 0.042), (0.048, 0.082), (0.009, 0.015)), 'tow': False, 'require_m5_align': True},
+    'cloth_heavy': {'shape': 'cloth', 'size_range': ((0.042, 0.068), (0.080, 0.120), (0.014, 0.024)), 'tow': True, 'require_m5_align': True},
 }
 
 
@@ -100,8 +98,8 @@ def collect_sim_episodes(
     *,
     num_episodes: int = 200,
     sim_profile: str = 'sim_z70',
-    categories: tuple[str, ...] = ('dodecahedron', 'sock', 'underwear', 'shirt', 'jeans', 'hoodie'),
-    camera_mode: str = 'front',
+    categories: tuple[str, ...] = ('cloth_light', 'cloth_heavy', 'dodecahedron'),
+    camera_mode: str = 'gripper',
     seed: int = 42,
     max_steps: int = 46,
 ) -> dict[str, Any]:
@@ -126,19 +124,29 @@ def collect_sim_episodes(
         tx = float(rng.uniform(0.37, 0.50))
         ty = float(rng.uniform(-0.08, 0.08))
         obj_yaw = float(rng.uniform(0.0, math.pi)) if prof.get('require_m5_align', False) else 0.0
-        half_z = float(prof['size'][2]) if prof['size'] is not None else OBJECT_SIZE_M / 2
+        size_val = prof.get('size')
+        if size_val is None and 'size_range' in prof:
+            sr = prof['size_range']
+            size_val = (
+                float(rng.uniform(*sr[0])),
+                float(rng.uniform(*sr[1])),
+                float(rng.uniform(*sr[2])),
+            )
+        half_z = float(size_val[2]) if size_val is not None else OBJECT_SIZE_M / 2
         obj: dict[str, Any] = dict(
             name='target', color=color, category=cat, x=tx, y=ty, z=half_z, yaw=obj_yaw,
             require_m5_align=bool(prof.get('require_m5_align', False)),
+            cloth_seed=int(seed + ep_idx),
         )
-        if prof['size'] is not None:
-            obj['shape'] = 'box'
-            obj['size'] = prof['size']
+        if size_val is not None:
+            obj['shape'] = prof.get('shape', 'cloth')
+            obj['size'] = size_val
 
         world = SimWorld(objects=[obj], sim_profile=sim_profile, switch_blackout_s=0.0, rng_seed=seed + ep_idx)
         try:
-            verb = 'tow' if prof['tow'] else 'pick up'
-            task = f'{verb} the {color} {cat}'
+            label = 'cloth' if cat.startswith('cloth') else cat
+            verb = 'grab and tow' if prof['tow'] else 'pick up'
+            task = f'{verb} the {color} {label}'
             recorder.start_episode(
                 task,
                 backend=sim_profile,
