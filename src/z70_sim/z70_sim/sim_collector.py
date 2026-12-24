@@ -111,7 +111,8 @@ def collect_sim_episodes(
     both arm/jaws and target stay visible without camera-switch latency.
     """
     rng = np.random.default_rng(seed)
-    colors = list(COLOR_RGBA.keys())
+    cloth_colors = ('grey', 'charcoal', 'black', 'denim', 'navy', 'beige', 'olive', 'blue', 'green', 'orange')
+    primary_colors = ('yellow', 'orange', 'green', 'blue', 'purple')
     recorder = EpisodeRecorder(output_dir)
     succeeded = 0
     total_steps = 0
@@ -120,10 +121,11 @@ def collect_sim_episodes(
     for ep_idx in range(num_episodes):
         cat = categories[ep_idx % len(categories)]
         prof = ITEM_PROFILES[cat]
-        color = colors[ep_idx % len(colors)]
+        palette = cloth_colors if cat.startswith('cloth') else primary_colors
+        color = palette[(ep_idx // len(categories)) % len(palette)]
 
-        tx = float(rng.uniform(0.37, 0.50))
-        ty = float(rng.uniform(-0.08, 0.08))
+        tx = float(rng.uniform(0.34, 0.54))
+        ty = float(rng.uniform(-0.10, 0.10))
         obj_yaw = float(rng.uniform(0.0, math.pi)) if prof.get('require_m5_align', False) else 0.0
         size_val = prof.get('size')
         if size_val is None and 'size_range' in prof:

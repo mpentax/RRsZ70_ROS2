@@ -49,6 +49,14 @@ COLOR_RGBA = {
     'green': (0.0, 0.85, 0.15, 1.0),
     'blue': (0.0, 0.35, 1.0, 1.0),
     'purple': (0.82, 0.12, 0.88, 1.0),
+    # Realistic muted garment tones for cloth generalization
+    'grey': (0.56, 0.55, 0.52, 1.0),
+    'charcoal': (0.28, 0.29, 0.31, 1.0),
+    'black': (0.12, 0.12, 0.13, 1.0),
+    'denim': (0.26, 0.36, 0.52, 1.0),
+    'navy': (0.13, 0.19, 0.32, 1.0),
+    'beige': (0.74, 0.68, 0.58, 1.0),
+    'olive': (0.35, 0.40, 0.28, 1.0),
 }
 DEFAULT_OBJECTS = (
     dict(name='yellow', color='yellow', x=0.68, y=0.0, z=OBJECT_SIZE_M / 2),
