@@ -375,7 +375,7 @@ class SimWorld:
 
       <camera name="front" pos="{self.cal['front_camera_x_m']} 0 {cam.h / 1000.0}" xyaxes="{front_xy}"
               resolution="1600 1200" sensorsize="1.6 1.2" focalpixel="{cam.f} {cam.f}"
-              principalpixel="{800.0 - cam.cx} {cam.cy - 600.0}"/>
+              principalpixel="{800.0 - cam.cx} {600.0 - cam.cy}"/>
 
       <body name="arm_vendor_frame" pos="{vendor_pos}" xyaxes="{vendor_xy}">
         <body name="arm_shoulder_link" pos="{sh_pos}">
@@ -395,7 +395,7 @@ class SimWorld:
                 <geom name="hand_visual" type="mesh" mesh="cad_hand" material="dark_mat" group="1" contype="0" conaffinity="0"/>
                 <camera name="gripper" pos="{grip_pos}" xyaxes="{grip_xy}"
                         resolution="1600 896" sensorsize="1.6 0.896" focalpixel="{fx_g} {fy_g}"
-                        principalpixel="{800.0 - cx_g} {cy_g - 448.0}"/>
+                        principalpixel="{800.0 - cx_g} {448.0 - cy_g}"/>
                 <body name="jaw_left" pos="0.0515 0.0106 0.0041">
                   <inertial pos="0.015 0 0" mass="0.015" diaginertia="1e-5 1e-5 1e-5"/>
                   <joint name="jaw_left_joint" type="hinge" axis="0 0 1"/>
