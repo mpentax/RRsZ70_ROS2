@@ -245,6 +245,15 @@ class SimWorld:
         front_xy = _xyaxes(R_front_mj)
 
         C_grip, R_grip_mount = planner.CAD_MOUNT
+        if self.sim_profile in ('sim_z70', 'sim_stress'):
+            # Apply ChArUco-calibrated pincher mount orientation (mount_calibration.yaml)
+            # and effective +5.5mm elbow->optical-center radius from 20261015T080103Z-pincher-intrinsics-arm.
+            C_grip = C_grip + np.array([0.0055, 0.0, 0.0])
+            R_grip_mount = R_grip_mount + np.array([
+                math.radians(float(self.cal.get('gripper_roll_deg', 0.0))),
+                math.radians(float(self.cal.get('gripper_pitch_down_deg', 0.0))),
+                math.radians(float(self.cal.get('gripper_yaw_deg', 0.0))),
+            ])
         R_grip_opt = hand.rpy(R_grip_mount) @ np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
         R_grip_mj = R_grip_opt @ np.diag([1.0, -1.0, -1.0])
         grip_xy = _xyaxes(R_grip_mj)
@@ -271,22 +280,39 @@ class SimWorld:
         l2 = float(self.cad['L2_m'])
 
         object_bodies = []
-        for obj in self.objects_spec:
-            rgba = ' '.join(map(str, COLOR_RGBA.get(obj['color'], (1.0, 0.7, 0.0, 1.0))))
+        for idx_obj, obj in enumerate(self.objects_spec):
+            base_rgba = COLOR_RGBA.get(obj['color'], (1.0, 0.7, 0.0, 1.0))
+            rgba = ' '.join(map(str, base_rgba))
+            shade = lambda f: ' '.join(f'{max(0.0, min(1.0, c * f)):.3f}' for c in base_rgba[:3]) + f' {base_rgba[3]}'
             gtype = obj.get('shape', 'cylinder')
             z0 = obj.get('z', self._object_half_z(obj))
-            if gtype == 'box':
+            if gtype == 'cloth':
+                # Generic procedural crumpled/folded cloth parameterized purely by (sx, sy, sz) and seed — no garment if/elif.
+                sx, sy, sz = obj.get('size', (0.035, 0.065, 0.012))
+                crng = np.random.default_rng(int(obj.get('cloth_seed', idx_obj + 17)))
+                f1x, f1y = float(crng.uniform(-0.30, 0.30) * sx), float(crng.uniform(-0.25, 0.25) * sy)
+                f2x, f2y = float(crng.uniform(-0.35, 0.35) * sx), float(crng.uniform(-0.30, 0.30) * sy)
+                e1z, e2z = float(crng.uniform(-0.25, 0.25)), float(crng.uniform(-0.30, 0.30))
+                drape_side = -1.0 if crng.random() < 0.5 else 1.0
+                geoms_xml = (
+                    f'<geom name="geom_obj_{obj["name"]}" type="box" size="{sx:.4f} {sy:.4f} {sz:.4f}" rgba="{rgba}" friction="1.2 0.02 0.005" condim="4"/>\n'
+                    f'      <geom name="geom_obj_{obj["name"]}_fold1" type="box" pos="{f1x:.4f} {f1y:.4f} {sz*0.52:.4f}" euler="0.06 -0.05 {e1z:.3f}" size="{sx*0.64:.4f} {sy*0.60:.4f} {sz*0.54:.4f}" rgba="{shade(0.87)}" contype="0" conaffinity="0"/>\n'
+                    f'      <geom name="geom_obj_{obj["name"]}_fold2" type="ellipsoid" pos="{f2x:.4f} {f2y:.4f} {sz*0.48:.4f}" euler="0 0 {e2z:.3f}" size="{sx*0.70:.4f} {sy*0.42:.4f} {sz*0.88:.4f}" rgba="{shade(0.80)}" contype="0" conaffinity="0"/>\n'
+                    f'      <geom name="geom_obj_{obj["name"]}_drape" type="capsule" fromto="{drape_side*sx*0.65:.4f} {-sy*0.30:.4f} {sz*0.18:.4f} {drape_side*sx*1.18:.4f} {sy*0.42:.4f} {sz*0.12:.4f}" size="{sz*0.78:.4f}" rgba="{shade(0.92)}" contype="0" conaffinity="0"/>\n'
+                    f'      <geom name="geom_obj_{obj["name"]}_ridge" type="capsule" fromto="0 {-sy*0.60:.4f} {sz*0.92:.4f} 0 {sy*0.60:.4f} {sz*0.92:.4f}" size="{sz*0.44:.4f}" rgba="{shade(1.07)}" contype="0" conaffinity="0"/>'
+                )
+            elif gtype == 'box':
                 sx, sy, sz = obj.get('size', (0.03, 0.03, 0.008))
-                geom_xml = f'type="box" size="{sx} {sy} {sz}"'
+                geoms_xml = f'<geom name="geom_obj_{obj["name"]}" type="box" size="{sx} {sy} {sz}" rgba="{rgba}" friction="1.2 0.02 0.005" condim="4"/>'
             else:
                 r = float(obj.get('radius', OBJECT_SIZE_M / 2))
                 h = float(obj.get('half_height', r))
-                geom_xml = f'type="cylinder" size="{r} {h}"'
+                geoms_xml = f'<geom name="geom_obj_{obj["name"]}" type="cylinder" size="{r} {h}" rgba="{rgba}" friction="1.2 0.02 0.005" condim="4"/>'
             object_bodies.append(f"""
     <body name="obj_{obj['name']}" pos="{obj['x']} {obj['y']} {z0}">
       <freejoint name="joint_obj_{obj['name']}"/>
       <inertial pos="0 0 0" mass="0.035" diaginertia="2.5e-5 2.5e-5 2.5e-5"/>
-      <geom name="geom_obj_{obj['name']}" {geom_xml} rgba="{rgba}" friction="1.2 0.02 0.005" condim="4"/>
+      {geoms_xml}
     </body>""")
 
         return f"""<mujoco model="z70_sim">
@@ -353,6 +379,7 @@ class SimWorld:
 
       <body name="arm_vendor_frame" pos="{vendor_pos}" xyaxes="{vendor_xy}">
         <body name="arm_shoulder_link" pos="{sh_pos}">
+          <joint name="shoulder_lift" type="slide" axis="0 0 1"/>
           <geom name="shoulder_mount_visual" type="mesh" mesh="cad_shoulder_mount" material="dark_mat" contype="0" conaffinity="0"/>
           <body name="arm_link1" pos="0 0 0" xyaxes="{m3_xy}">
             <inertial pos="{l1 / 2} 0 0" mass="0.18" diaginertia="0.0005 0.0005 0.0002"/>
@@ -409,6 +436,7 @@ class SimWorld:
             self.in_cleaning = 0
             self.in_returning = 0
             self.deployed = False
+            self.deploy_phase = 0.0
             self.grab_mode = 0
             self.gripped_object = None
             self.gripped_local_offset = np.zeros(3)
@@ -459,11 +487,52 @@ class SimWorld:
         )
         return T_world_base @ T_base_hand
 
+    # Keyframes matching real Saros Z70 deployment video (water-square-leaf.mov frames 12..18):
+    # (phase, arm_lid_m, shoulder_lift_m, m3_deg, m4_deg, m5_deg, m6_deg)
+    DEPLOY_KEYFRAMES: tuple[tuple[float, float, float, float, float, float, float], ...] = (
+        (0.00, 0.058, -0.055,  90.0, 170.0, 0.0,  0.0),  # stowed inside compartment, lid closed
+        (0.22, 0.000, -0.045,  90.0, 170.0, 0.0,  0.0),  # lid slides back, bay opens
+        (0.45, 0.000,  0.000, 118.0, 155.0, 0.0,  0.0),  # shoulder tower rises, link1 pitches up, link2 tucked
+        (0.75, 0.000,  0.000, 138.0, 115.0, 0.0, 90.0),  # link2 unfolds upright, ID68 faces forward, jaws open
+        (1.00, 0.000,  0.000, 150.0,  45.0, 0.0, 90.0),  # WORKING_POS: link1 back, link2 horizontal forward
+    )
+
+    def set_deploy_phase(self, phase: float) -> dict[str, float]:
+        """Interpolate the staged arm deployment animation (0.0=stowed .. 1.0=WORKING_POS)."""
+        t = max(0.0, min(1.0, float(phase)))
+        with self.lock:
+            self.deploy_phase = t
+            kfs = self.DEPLOY_KEYFRAMES
+            lo, hi = kfs[0], kfs[-1]
+            for a, b in zip(kfs, kfs[1:]):
+                if a[0] <= t <= b[0]:
+                    lo, hi = a, b
+                    break
+            u = 0.0 if hi[0] == lo[0] else (t - lo[0]) / (hi[0] - lo[0])
+            vals = [lo[i] + u * (hi[i] - lo[i]) for i in range(1, 7)]
+            self.deployed = t >= 0.999
+            self.joints = {'m3': vals[2], 'm4': vals[3], 'm5': vals[4], 'm6': vals[5]}
+            self.data.qpos[self._joint_qpos_adr('base_x')] = self.pose[0]
+            self.data.qpos[self._joint_qpos_adr('base_y')] = self.pose[1]
+            self.data.qpos[self._joint_qpos_adr('base_yaw')] = self.pose[2]
+            self.data.qpos[self._joint_qpos_adr('arm_lid')] = vals[0]
+            self.data.qpos[self._joint_qpos_adr('shoulder_lift')] = vals[1]
+            q = app_to_urdf(vals[2], vals[3], vals[4], vals[5])
+            self.data.qpos[self._joint_qpos_adr('m3_joint')] = q['m3_joint']
+            self.data.qpos[self._joint_qpos_adr('m4_joint')] = q['m4_joint']
+            self.data.qpos[self._joint_qpos_adr('m5_joint')] = q['m5_joint']
+            opening = float(self.hand_cfg['opening_ratio']) * 2.0
+            self.data.qpos[self._joint_qpos_adr('jaw_left_joint')] = q['m6_left_joint'] * opening
+            self.data.qpos[self._joint_qpos_adr('jaw_right_joint')] = q['m6_right_joint'] * opening
+            mujoco.mj_forward(self.model, self.data)
+            return {'phase': t, 'arm_lid': vals[0], 'shoulder_lift': vals[1], **self.joints}
+
     def _sync_kinematics(self) -> None:
         self.data.qpos[self._joint_qpos_adr('base_x')] = self.pose[0]
         self.data.qpos[self._joint_qpos_adr('base_y')] = self.pose[1]
         self.data.qpos[self._joint_qpos_adr('base_yaw')] = self.pose[2]
         self.data.qpos[self._joint_qpos_adr('arm_lid')] = 0.0 if self.deployed else 0.058
+        self.data.qpos[self._joint_qpos_adr('shoulder_lift')] = 0.0 if self.deployed else -0.055
         q = app_to_urdf(*self._active_joints())
         self.data.qpos[self._joint_qpos_adr('m3_joint')] = q['m3_joint']
         self.data.qpos[self._joint_qpos_adr('m4_joint')] = q['m4_joint']
