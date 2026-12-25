@@ -65,7 +65,7 @@ class ChunkMux:
         on_reject=None,
         arm_step_cooldown_s: float = 0.55,
         grip_cooldown_s: float = 1.5,
-        rc_start_settle_s: float = 2.5,
+        rc_start_settle_s: float = 5.0,
         base_step_pacing_scale: float = 0.85,
     ):
         self.limits = limits
