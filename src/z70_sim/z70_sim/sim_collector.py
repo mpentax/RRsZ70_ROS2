@@ -14,7 +14,7 @@ import numpy as np
 from z70_description import arm_model as hand
 from z70_description.arm_model import JOINT_STEP_DEG, LIMITS, vendor_forward
 from z70_driver.recorder import EpisodeRecorder
-from z70_sim.world import COLOR_RGBA, OBJECT_SIZE_M, SimWorld
+from z70_sim.world import COLOR_RGBA, OBJECT_SIZE_M, REACH_LIMIT_M, SimWorld
 
 ITEM_PROFILES: dict[str, dict[str, Any]] = {
     'dodecahedron': {'shape': 'cube', 'size': None, 'tow': False, 'require_m5_align': False},
@@ -47,7 +47,7 @@ def _solve_joint_targets(world: SimWorld, target_world: np.ndarray) -> tuple[flo
     try:
         for m3 in m3_vals:
             for m4 in m4_vals:
-                if vendor_forward(m3, m4)[1][0] > 0.367:
+                if vendor_forward(m3, m4)[1][0] > REACH_LIMIT_M:
                     continue
                 world.joints['m3'] = float(m3)
                 world.joints['m4'] = float(m4)
@@ -106,9 +106,8 @@ def collect_sim_episodes(
 ) -> dict[str, Any]:
     """Generate randomized scripted-expert pickup & tow episodes in MuJoCo.
 
-    Calibrated to real Z70 hardware (episode_000009): grasp sweet spot at
-    x ~= 0.427 m (m3 ~= 250 deg, m4 ~= 105 deg) with front camera active so
-    both arm/jaws and target stay visible without camera-switch latency.
+    Success measures simulated target displacement following attachment.
+    Physical pose calibration and retention are separate validation steps.
     """
     rng = np.random.default_rng(seed)
     cloth_colors = ('grey', 'charcoal', 'black', 'denim', 'navy', 'beige', 'olive', 'blue', 'green', 'orange')
@@ -155,6 +154,8 @@ def collect_sim_episodes(
                 backend=sim_profile,
                 metadata={
                     'category': cat, 'tow': prof['tow'], 'camera_mode': camera_mode,
+                    'scene': obj, 'collection_seed': seed, 'scene_index': ep_idx,
+                    'grasp_model': 'proximity' if sim_profile == 'sim_oracle' else 'bilateral_mesh',
                     'target_xy': [round(tx, 4), round(ty, 4)], 'target_yaw_deg': round(math.degrees(obj_yaw), 1),
                     'require_m5_align': bool(prof.get('require_m5_align', False)), 'color': color,
                 },
@@ -163,12 +164,15 @@ def collect_sim_episodes(
             front_jpeg, _, _, _ = world.render_jpeg()
             front_age_s = 0.0
 
-            world.handle_rpc('app_pick_up_enter_exit', {'flag': 2})
+            # Manual mode keeps the arm down during a tow.
+            world.handle_rpc('app_pick_up_enter_exit', {'flag': 1 if prof['tow'] else 2})
             world.handle_rpc('app_arm_out_compartment', [])
             if camera_mode == 'gripper':
                 world.handle_rpc('app_change_camera', {'flag': 1})
 
-            grasped = False
+            grasped = lifted = False
+            blocked = False
+            tow_origin = None
             towed = False
             tow_steps_left = 4 if prof['tow'] else 0
             seq = 1
@@ -195,16 +199,17 @@ def collect_sim_episodes(
                     world.handle_rpc('app_rc_move', [{'velocity': vx, 'omega': 0.0, 'duration': 150, 'seqnum': seq}])
                     seq += 1
                     tow_steps_left -= 1
-                    towed = tow_steps_left == 0
+                    travel = float(np.linalg.norm(world._get_object_pos('target')[:2] - tow_origin))
+                    towed = tow_steps_left == 0 and world.gripped_object == 'target' and travel >= 0.02
                     recorder.record_step(
                         action={'policy_id': 'scripted_expert', 'has_base': True, 'v_x': vx, 'omega_z': 0.0,
                                 'duration_ms': 150, 'has_arm': False, 'arm_steps': [0, 0, 0, 0, 0], 'gripper': 0},
                         state=world.status_dict(), arm=arm_obs,
                         front_jpeg=front_jpeg if (camera_mode == 'front' or step_i == 0) else None, front_age_s=f_age,
-                        gripper_jpeg=grip_jpeg, gripper_age_s=g_age, outcome={'ok': True, 'towed': towed},
+                        gripper_jpeg=grip_jpeg, gripper_age_s=g_age, outcome={'ok': True, 'towed': towed, 'travel_m': travel},
                     )
                     total_steps += 1
-                    if towed:
+                    if tow_steps_left == 0:
                         break
                     continue
 
@@ -246,20 +251,29 @@ def collect_sim_episodes(
                     total_steps += 1
                     continue
 
-                goal_m3, goal_m4 = _solve_joint_targets(world, target_pos)
+                grasp_target = target_pos.copy()
+                if prof.get('require_m5_align', False) and float((obj.get('size') or (0.03, 0.03, 0.02))[2]) <= 0.015:
+                    grasp_target[2] = 0.0
+                goal_m3, goal_m4 = _solve_joint_targets(world, grasp_target)
                 goal_m5 = _solve_m5_target(world, obj, goal_m3, goal_m4)
                 s3 = _step_toward(m3, goal_m3)
                 s4 = _step_toward(m4, goal_m4)
                 s5 = _step_toward(m5, goal_m5)
                 if s3 == 0 and s4 == 0 and s5 == 0:
                     world.handle_rpc('app_grip', {'flag': 0})
-                    grasped = world.gripped_object is not None
+                    grasped = world.gripped_object == 'target'
+                    after = world._get_object_pos('target')
+                    tow_origin = after[:2].copy()
+                    rise = float(after[2] - target_pos[2])
+                    # Simulator-only displacement checks, pending physical calibration.
+                    lifted = grasped and rise >= 0.02
                     recorder.record_step(
                         action={'policy_id': 'scripted_expert', 'has_base': False, 'v_x': 0.0, 'omega_z': 0.0,
                                 'duration_ms': 100, 'has_arm': False, 'arm_steps': [0, 0, 0, 0, 0], 'gripper': -1},
                         state=world.status_dict(), arm=arm_obs,
                         front_jpeg=front_jpeg if (camera_mode == 'front' or step_i == 0) else None, front_age_s=f_age,
-                        gripper_jpeg=grip_jpeg, gripper_age_s=g_age, outcome={'ok': True, 'grasped': grasped},
+                        gripper_jpeg=grip_jpeg, gripper_age_s=g_age, outcome={'ok': True, 'grasped': grasped, 'lifted': lifted,
+                            'rise_m': rise, 'contact': world.last_grasp.get('target')},
                     )
                     total_steps += 1
                     if not prof['tow'] or not grasped:
@@ -277,6 +291,9 @@ def collect_sim_episodes(
                         if (world.joints['m3'], world.joints['m4'], world.joints['m5']) != before_m:
                             s3, s4, s5 = alt[0], alt[1], alt[2]
                             break
+                if (world.joints['m3'], world.joints['m4'], world.joints['m5']) == before_m:
+                    blocked = True
+                    break
                 signed = [1 if s_ == 1 else -1 if s_ == 2 else 0 for s_ in (s3, s4, s5)]
                 recorder.record_step(
                     action={'policy_id': 'scripted_expert', 'has_base': False, 'v_x': 0.0, 'omega_z': 0.0,
@@ -287,8 +304,13 @@ def collect_sim_episodes(
                 )
                 total_steps += 1
 
-            ok = (grasped and towed) if prof['tow'] else grasped
-            recorder.finish_episode(success=ok, note='towed' if towed else ('grasped' if grasped else 'missed'))
+            ok = towed if prof['tow'] else lifted
+            note = 'blocked:' + world.last_arm_result if blocked else 'missed'
+            if ok:
+                note = 'towed' if prof['tow'] else 'lifted'
+            elif grasped:
+                note = 'insufficient_motion'
+            recorder.finish_episode(success=ok, note=note)
             per_cat[cat][1] += 1
             if ok:
                 succeeded += 1
