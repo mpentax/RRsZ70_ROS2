@@ -251,10 +251,7 @@ def collect_sim_episodes(
                     total_steps += 1
                     continue
 
-                grasp_target = target_pos.copy()
-                if prof.get('require_m5_align', False) and float((obj.get('size') or (0.03, 0.03, 0.02))[2]) <= 0.015:
-                    grasp_target[2] = 0.0
-                goal_m3, goal_m4 = _solve_joint_targets(world, grasp_target)
+                goal_m3, goal_m4 = _solve_joint_targets(world, target_pos)
                 goal_m5 = _solve_m5_target(world, obj, goal_m3, goal_m4)
                 s3 = _step_toward(m3, goal_m3)
                 s4 = _step_toward(m4, goal_m4)
