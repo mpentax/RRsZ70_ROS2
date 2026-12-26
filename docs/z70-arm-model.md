@@ -15,7 +15,8 @@ Paths below are relative to `src/z70_description/`.
 | Source | Geometry and Role |
 | :--- | :--- |
 | [`config/cad_arm.yaml`](../src/z70_description/config/cad_arm.yaml) & [`meshes/cad/`](../src/z70_description/meshes/cad/README.md) | CAD link lengths `L1 = 0.1772 m` (`M3 -> M4`), `L2 = 0.1157 m` (`M4 -> M5`); shoulder pivot `[0.1429, -0.0117, 0.1266] m` in `base_footprint`; wrist camera offset `[0.0355, 0.0075, -0.0109] m`. Drives URDF visual/structural links, `arm_model.cad_forward()`, `arm_model.hand_pose()`, and `planner` physical points (`operational_point()`, `arm_kinematics()`). |
-| [`config/mount_calibration.yaml`](../src/z70_description/config/mount_calibration.yaml) | Front camera mount (`x = 0.275 m`, `z = 0.0582 m`), arm-frame yaw/origin alignment, `M3` angular offset, and underside `ID68` marker transform used by `perception.front_jaw()`. |
+| [`config/mount_calibration.yaml`](../src/z70_description/config/mount_calibration.yaml) | Front camera mount (`x = 0.275 m`, `z = 0.0582 m`), arm-frame yaw/origin alignment, `+0.024 m` lateral jaw offset left of front-camera centerline, `M3` angular offset, and underside `ID68` marker transform used by `perception.front_jaw()`. |
+| [`config/z70_gripper_camera_info.yaml`](../src/z70_description/config/z70_gripper_camera_info.yaml) | ChArUco-calibrated gripper camera intrinsics (`1600x896`, `fx = 830.84`, `fy = 830.22`, `cx = 800.44`, `cy = 305.95`; principal point sits well above vertical center, placing open jaws symmetrically at top-center). |
 | [`config/pincher_geometry.yaml`](../src/z70_description/config/pincher_geometry.yaml) | Housing and finger collision boxes, grasp reference point (`+0.0853 m` ahead of `M5`), 15 mm clearance margin, and jaw `opening_ratio = 2/3`. |
 | [`z70_description/arm_model.py`](../src/z70_description/z70_description/arm_model.py) | `cad_forward(state)` returning `(shoulder, elbow, wrist, grasp)` in `base_footprint`, plus `vendor_forward()`, `vendor_inverse()`, and `vendor_check()` implementing the app's 2-D sagittal model strictly for firmware admission diagnostics. |
 
@@ -67,7 +68,7 @@ The robot's `get_status` response reports arm session and action state inside `c
 | `1` | `app_arm_out_compartment: {}` | Unstows the arm to `WORKING_POS` `(150°, 45°, 0°, 90°)`. Firmware may rotate the chassis during its obstruction check. |
 | `2` | `app_arm_in_compartment: {}` | Stows the arm into the chassis compartment (`IN_ROBOT`). |
 | `3` | `app_open_gripper: {}` | Fault-recovery jaw open (used by the abnormal-arm recovery wizard). |
-| `4` | `app_grip: {}` | Closes the gripper jaws in place without lifting the arm. |
+| `4` | `app_grip: {"flag": 0}` | Closes the gripper jaws in place without lifting the arm (`{"flag": 0}` is required by firmware). |
 | `5` | `app_put_down: {"flag": 0}` | Mode-dependent release: in Manual Mode (`grab_mode == 1`), opens the jaws in place while preserving arm pose (`IN_PROCESS_POS`, `M6 = 90°`). In Remote-Pickup Mode (`grab_mode == 2`), runs the autonomous floor put-down sequence. |
 | `6` | `app_pick_up_enter_exit: {"flag": 1}` | Enters Manual Arm Mode (`grab_mode = 1`). |
 | `7` | `app_pick_up_enter_exit: {"flag": 2}` | Enters Video Remote-Pickup Mode (`grab_mode = 2`). |
@@ -90,6 +91,11 @@ The robot's `get_status` response reports arm session and action state inside `c
   - Blockly editor blocks `arm_m3..arm_m6` compile to `{"cmd_id": "arm_joints", "value": [M3, M4, M5, M6], "step": N}`, where `step` is the count of 10° increments (`1..20`) and the first non-zero slot in `M3 -> M4 -> M5 -> M6` takes priority.
 - **Joint Telemetry (`app_get_arm_joints_data: {}`):**
   - Returns `{"data": [0, 0, 0]}` across stowed, manual (`flag: 1`), and remote-pickup (`flag: 2`) modes. Because the firmware does not report live joint encoder angles on this RPC, `z70_driver` tracks joint state via `ArmEstimator` dead reckoning anchored on stow/unstow events and explicit visual anchors (`/z70/arm/anchor`).
+- **Hardware Sequencing & Mode Constraints:**
+  - **Single H.264 video encoder:** `front` (`1600x1200`) and `gripper` (`1600x896`) share one hardware encoder; `app_change_camera` takes `~1–2 s` to reconfigure and emit a new IDR keyframe. Stay on `front` through approach/deploy and switch once to `gripper` for final alignment and grasp.
+  - **RC / arm mode exclusion & settle:** Base RC and arm/grip commands are mutually exclusive — always send `app_rc_stop` + `app_rc_end` before `app_arm_move` or `app_grip`. After `app_rc_start` (especially post-stow), wait `~5.0 s` before sending `app_rc_move` or the wheels ignore the pulses.
+  - **Safe release & stow order:** Never call `app_arm_in_compartment` immediately after `app_put_down` while cloth is still releasing. Run `app_put_down: {"flag": 0}` -> wait `~2.5 s` -> `app_arm_in_compartment: {}` -> wait until `grab_status == 0` -> `app_pick_up_enter_exit: {"flag": 0}`.
+  - **Reach-guard descent detour:** Descending from `WORKING_POS` `(150°, 45°)` to floor grasp poses `(250°, 85°..105°)` crosses the `0.367 m` vendor reach guard if `M3` and `M4` step up together the whole way; insert `[1, 2, s5]` (`+M3, -M4`) detour steps once `M4` reaches `105°..115°`.
 
 ---
 
@@ -112,9 +118,17 @@ Evaluated in order:
 1. `M3 in [90°, 270°]`, `M4 in [35°, 170°]`, `M5 in [0°, 155°]` -> `FAULT_JOINT_LIMIT`
 2. `end.y > 0.37 m` -> `FAULT_ARM_HEIGHT`
 3. `|end.x| < 0.24 m` and `end.y < 0.14 m` -> `FAULT_ROBOT_COLLISION`
-4. `end.y < 0.01 m` -> `FAULT_GROUND_COLLISION`
+4. `end.y < 0.01 m` -> `FAULT_GROUND_COLLISION` *(Android plugin check only; live robot firmware accepts `(M3=250°, M4=85°)` at `end.y = +0.0027 m`, which is required to pinch flat ~3 mm cloth cleanly off the floor)*
 5. `|end.x| > 0.37 m` -> `FAULT_PROJECTION`
 6. `M4 - M3 + 90° > 15°` -> `FAULT_A4_ANGLE` (forearm cannot pitch more than 15° above horizontal)
+
+### Hardware-Verified Floor Grasp Poses (`M5 = 0°..155°`)
+
+| Pose (`M3`, `M4`) | Vendor `end_pos (x, y)` | `base_footprint` Jaw `(x, z)` | Verified Use |
+| :--- | :--- | :--- | :--- |
+| `(250°, 105°)` | `(0.3319, +0.0328) m` | `(0.423 m, +21.6 mm)` | Rigid objects (dodecahedron) / thick folded garments |
+| `(250°, 95°)` | `(0.3009, +0.0149) m` | `(0.394 m, +4.7 mm)` | Medium-thickness cloth folds (~1 cm) |
+| `(250°, 85°)` | `(0.2674, +0.0027) m` | `(0.362 m, -6.8 mm)` | Flat ~3 mm cloth (sock lying flat on floor / paper) |
 
 ### Named Poses (`POSES`, `#32743`)
 
