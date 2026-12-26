@@ -60,3 +60,39 @@ are unchanged.
 
 Standalone `ros2 run z70_sim sim_sidecar` also defaults to `127.0.0.1:57110`.
 Use `--port 0` for an OS-assigned port, or `--port PORT` for an explicit port.
+
+## Cloth pickup controls for sim_z70
+
+The controls are opt-in for `evaluate_horizon`. Start a new controller for each pickup and use a fresh front frame captured before deployment. The camera calibration assumes a single cloth on the floor. The held view stays fixed during a pickup. The controller tracks the base using acknowledged RC commands and the simulator's drive calibration.
+
+```python
+from z70_sim.cloth_control import ClothControl
+from z70_sim.policy import evaluate_horizon
+
+# Use the same SmolVlaSubprocessAdapter with round_arm=True and steps_per_chunk=3.
+control = ClothControl(hold=True, wrist=True, gate=True, on_transfer=begin_transport)
+control.observe(policy.estimate_cloth(front_jpeg, readout_path))
+metrics = evaluate_horizon(
+    world, policy, max_steps=44, steps_per_inference=3,
+    initial_held={'front': (front_jpeg, capture_time)},
+    cloth_control=control,
+    progress_fn=lambda sim: float(control.phase == 'transfer'),
+)
+```
+
+Supply a zero-argument function for `begin_transport` or omit the callback to stop at transfer. Start evaluation after deployment with the gripper camera selected. Use the same base pose at front capture and deployment. Check the task-specific success metric explicitly. The default horizon progress only reports whether any actions ran.
+
+* `hold` revokes the queued chunk after simulated attachment. The transfer callback runs only if forward kinematics also confirms a jaw rise of at least 20 mm. Insufficient rise stops the policy in `hold_fault`.
+* `wrist` targets the estimated narrow axis with discrete M5 corrections. It preserves base and gripper priority.
+* `gate` checks the estimated jaw error before allowing the requested close. Limits are 22 degrees of axial error, 19 mm vertical error and 52 mm planar error. The minimum magnitude of the predicted doubled-angle vector is 0.15. The controller can reposition the base, M3 and M4 while a close is pending. M5 correction requires `wrist`. If the gate never allows closure, count the trial as unsuccessful.
+
+For the calibrated readout, run this from the repository root with the isolated SmolVLA environment. It fits a separate ridge regression on the front embeddings from the 500 simulated scenes with collection seed 12000. The main policy stays frozen.
+
+```sh
+D="$HOME/.local/share/RRsZ70_ROS2"
+"$HOME/.venvs/roboclaw-vla/bin/python" src/z70_sim/z70_sim/cloth_head.py \
+  "$D/datasets/cotrain_cloth_0.12" "$D/models/smolvla_z70_cloth_0.13" \
+  "$D/models/cloth_front_013.npz"
+```
+
+The simulator supplies joint readings and a post-close attachment signal. No target coordinates, target yaw or contact labels enter the approach controller at inference. The live ROS runner remains unchanged.

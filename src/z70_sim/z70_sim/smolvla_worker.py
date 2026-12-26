@@ -50,12 +50,15 @@ def main() -> None:
     proto_out.write(json.dumps({'ready': True, 'model': args.model, 'device': device, 'load_s': round(load_s, 3)}) + '\n')
     proto_out.flush()
 
+    readout = None
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
         req = json.loads(line)
         t0 = time.perf_counter()
+        if 'seed' in req:
+            torch.manual_seed(int(req['seed']))
         state_vals = [float(x) for x in (req.get('state') or [0.0] * 6)[:6]]
         state_vals += [0.0] * (6 - len(state_vals))
         n_steps = max(1, min(10, int(req.get('steps', 5))))
@@ -70,6 +73,17 @@ def main() -> None:
         }
         inp = pre(batch)
         with torch.inference_mode():
+            if req.get('front_readout'):
+                path = req['front_readout']
+                if readout is None or readout[0] != path:
+                    with np.load(path, allow_pickle=False) as head:
+                        readout = (path, head['center'], head['weights'], head['bias'])
+                imgs, _ = policy.prepare_images(inp)
+                feat = policy.model.vlm_with_expert.embed_image(imgs[0]).float().cpu().numpy().ravel()
+                values = (feat - readout[1]) @ readout[2] + readout[3]
+                proto_out.write(json.dumps({'estimate': values.tolist()}) + '\n')
+                proto_out.flush()
+                continue
             chunk = policy.predict_action_chunk(inp)
         actions = []
         for idx in range(min(n_steps, int(chunk.shape[1]))):

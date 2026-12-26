@@ -122,6 +122,8 @@ class SmolVlaSubprocessAdapter(PolicyAdapter):
         priority: int = 2,
         steps_per_chunk: int = 5,
         action_scale_rad: float = math.radians(5.0),
+        round_arm: bool = False,
+        inference_seed: int | None = None,
     ):
         self.policy_id = f'smolvla:{Path(model).name}'[:64]
         self.lease_id = lease_id
@@ -129,6 +131,8 @@ class SmolVlaSubprocessAdapter(PolicyAdapter):
         self.task = task
         self.steps_per_chunk = steps_per_chunk
         self.action_scale_rad = float(action_scale_rad)
+        self.round_arm = round_arm
+        self.inference_seed = inference_seed
         self.last_inference_ms: float | None = None
         self.inference_ms_history: list[float] = []
         worker_script = Path(__file__).resolve().parent / 'smolvla_worker.py'
@@ -155,6 +159,13 @@ class SmolVlaSubprocessAdapter(PolicyAdapter):
             priority=priority,
         )
 
+    def estimate_cloth(self, front: bytes, readout: str | Path) -> list[float]:
+        """Run once before the pickup, outside the chunk freshness timer."""
+        request = {'front_readout': str(readout), 'front_b64': base64.b64encode(front).decode('ascii')}
+        self._proc.stdin.write(json.dumps(request) + '\n')
+        self._proc.stdin.flush()
+        return json.loads(self._proc.stdout.readline())['estimate']
+
     def _predict(self, obs: EmbodimentObs) -> list[dict[str, Any]]:
         assert self._proc.stdin is not None and self._proc.stdout is not None
         joints = obs.joints_deg_est or {}
@@ -173,6 +184,9 @@ class SmolVlaSubprocessAdapter(PolicyAdapter):
             'front_b64': base64.b64encode(obs.front.jpeg).decode('ascii') if obs.front.jpeg else None,
             'gripper_b64': base64.b64encode(obs.gripper.jpeg).decode('ascii') if obs.gripper.jpeg else None,
         }
+        if self.inference_seed is not None:
+            req['seed'] = self.inference_seed
+            self.inference_seed += 1
         self._proc.stdin.write(json.dumps(req) + '\n')
         self._proc.stdin.flush()
         reply_line = self._proc.stdout.readline()
@@ -193,6 +207,11 @@ class SmolVlaSubprocessAdapter(PolicyAdapter):
             if abs(grip) >= 0.5:
                 out.append({'dq_rad': [0.0] * 5, 'gripper': grip})
             elif has_arm_intent:
+                if self.round_arm:
+                    # Signed labels describe one vendor step, including at the half-step boundary.
+                    unit = self._quantizer._joint_step_rad
+                    dq = [math.copysign(unit, q) if abs(q) >= self.action_scale_rad / 2 else 0.0
+                          for q in dq]
                 out.append({'dq_rad': dq, 'gripper': 0.0})
             elif abs(v_x) > 0.06 or abs(omega_z) > 0.15:
                 out.append({
@@ -269,6 +288,7 @@ def evaluate_horizon(
     initial_held: dict[str, tuple[bytes, float]] | None = None,
     stop_on_success: bool = False,
     steps_per_inference: int = 1,
+    cloth_control=None,
 ) -> dict[str, Any]:
     """Run a PolicyAdapter against SimWorld through L0 ChunkMux and compute horizon metrics.
 
@@ -276,9 +296,16 @@ def evaluate_horizon(
     without pausing for re-inference between every step.
     """
     rejected: list[str] = []
+
+    def dispatch(method, params, _timeout):
+        ok = world.handle_rpc(method, params)[0] == 'ok'
+        if ok and cloth_control and method == 'app_rc_move':
+            cloth_control.base_pulse(params[0])
+        return ok
+
     mux = ChunkMux(
         limits=limits or EmbodimentLimits(),
-        dispatch_rpc=lambda m, p, _t: world.handle_rpc(m, p)[0] == 'ok',
+        dispatch_rpc=dispatch,
         is_deployed=lambda: bool(world.deployed),
         on_reject=lambda reason, _pid: rejected.append(reason),
         arm_step_cooldown_s=0.0,
@@ -293,6 +320,7 @@ def evaluate_horizon(
     t_start = time.monotonic()
     executed = 0
 
+    transferred = False
     for _ in range(max_steps):
         now = time.time()
         try:
@@ -328,10 +356,18 @@ def evaluate_horizon(
             continue
         n_exec = max(1, min(int(steps_per_inference), len(chunk.steps)))
         for sub_i in range(n_exec):
+            if cloth_control:
+                cloth_control.adjust(chunk.steps[sub_i], world.joints, cloth_control.odometry)
             ran = mux.step_once()
             if not ran:
                 break
             executed += 1
+            if cloth_control and cloth_control.after_step(
+                    chunk.steps[sub_i], world.joints, world.gripped_object is not None):
+                mux.revoke()
+                transferred = True
+                if cloth_control.phase == 'transfer' and cloth_control.on_transfer:
+                    cloth_control.on_transfer()
             if recorder is not None:
                 s0 = chunk.steps[sub_i]
                 recorder.record_step(
@@ -353,9 +389,11 @@ def evaluate_horizon(
                     gripper_age_s=obs.gripper.age_s if math.isfinite(obs.gripper.age_s) else None,
                     outcome={'ok': True},
                 )
+            if transferred:
+                break
             if stop_on_success and progress_fn is not None and float(progress_fn(world)) >= 1.0:
                 break
-        if stop_on_success and progress_fn is not None and float(progress_fn(world)) >= 1.0:
+        if transferred or (stop_on_success and progress_fn is not None and float(progress_fn(world)) >= 1.0):
             break
 
     elapsed = time.monotonic() - t_start
