@@ -34,12 +34,12 @@ from z70_interfaces.msg import (EvidenceStamp, RobotState, CameraState, FrameMet
                                 CalibrationState, OdometryStatus)
 from z70_interfaces.srv import SelectCamera, RefreshMap
 from z70_description.arm_model import (
-    HAND_STEP_M, JOINT_STEP_DEG, LIMITS, POSES, config_path, vendor_check, vendor_forward, vendor_inverse,
+    DEPLOY_SECONDS, deploy_pose, turret_clearance, HAND_STEP_M, JOINT_STEP_DEG, LIMITS, POSES, config_path, vendor_check, vendor_forward, vendor_inverse,
 )
 from z70_mapping.node import decode_map, room_names
 from .commands import CommandSurfaces, LATCHED, host_ms, host_time, uid
 
-STOW_VISUAL = dict(m3=90., m4=170., m5=0., m6=0.)
+STOW_VISUAL = dict(zip(('m3', 'm4', 'm5', 'm6'), deploy_pose(0.)[4:]))
 CAMERAS = {'front': 1, 'gripper': 2}
 ARM_METHODS = {'app_arm_out_compartment', 'app_arm_in_compartment', 'app_open_gripper',
     'app_grip', 'app_arm_move', 'app_arm_direction_move', 'app_start_program',
@@ -593,6 +593,13 @@ def app_to_urdf(m3, m4, m5, m6):
                 m5_joint=-math.radians(m5), m6_left_joint=f, m6_right_joint=f)
 
 
+def display_pose(phase, joints=None):
+    lid, slide, roll, yaw, *angles = deploy_pose(phase)
+    q = app_to_urdf(*angles) if joints is None else app_to_urdf(**joints)
+    return dict(q, shoulder_slide_x=turret_clearance(yaw), shoulder_slide_y=slide, shoulder_lift=math.radians(roll),
+                shoulder_yaw=math.radians(yaw), arm_lid=lid)
+
+
 def urdf_to_app(names, positions) -> dict[str, float]:
     q = dict(zip(names or (), positions or ()))
     if not all(k in q for k in ('m3_joint', 'm4_joint', 'm5_joint')):
@@ -631,6 +638,7 @@ class Driver(CommandSurfaces, Node):
         self.samples = {}
         self.arm_payload = None
         self.display_sample = None
+        self.display_started = None
         self.estimate_source = 1
         self.good_at = {}
         self.stop_event = threading.Event()
@@ -664,6 +672,7 @@ class Driver(CommandSurfaces, Node):
         self.create_service(SelectCamera, '/z70/camera/select', self.select, callback_group=group)
         self.create_service(RefreshMap, '/z70/map/refresh', self.refresh, callback_group=group)
         self.create_timer(.25, self.check_stale)
+        self.create_timer(1/30, self._animate_display)
         estimate_default = str(Path(os.environ.get('XDG_DATA_HOME', str(Path.home()/'.local/share')))/'RRsZ70_ROS2/arm-estimate.json')
         self.estimator = ArmEstimator(path=param('arm_estimate_path', estimate_default))
         self.embodiment_path = param('embodiment_config', str(config_path('embodiment.yaml')))
@@ -749,16 +758,27 @@ class Driver(CommandSurfaces, Node):
                 pub.publish(msg)
         self.diagnostic(name, 'OBSERVATION_GAP')
 
+    def _animate_display(self):
+        if self.display_started is not None:
+            self._publish_display()
+
     def _publish_display(self, sample=None):
         with self.sample_lock:
             if sample is not None:
                 self.display_sample = sample
-                fresh = sample
+                fresh = deepcopy(sample)
             elif self.display_sample is not None:
                 fresh = deepcopy(self.display_sample)
                 fresh.header.stamp = self.get_clock().now().to_msg()
             else:
                 return
+            if self.display_started is not None:
+                phase = (time.monotonic() - self.display_started) / DEPLOY_SECONDS
+                if phase < 1.:
+                    fresh.position = list(display_pose(phase).values())
+                    fresh.header.stamp = self.get_clock().now().to_msg()
+                else:
+                    self.display_started = None
         self.pub_js.publish(fresh)
         self.pub_display.publish(fresh)
 
@@ -791,6 +811,9 @@ class Driver(CommandSurfaces, Node):
                             for name in ('state','selection','arm','map'): self.gap(name)
                         self.backend_session = d['observationSession']
                         self.session = self.acquisition_session(self.backend_session)
+                if 'simDeployStarted' in d:
+                    with self.sample_lock:
+                        self.display_started = d['simDeployStarted']
                 telemetry = d.get('telemetry', {})
                 entry = telemetry.get('status', {})
                 values = entry.get('value')
@@ -883,11 +906,21 @@ class Driver(CommandSurfaces, Node):
         if d.get('state') == 'IN_ROBOT' and not m.restored:
             m.validity.value = 3; m.validity.reason = 'COMMAND_DERIVED_STOW'
         m.unknown_reason = '' if usable else 'UNRECONCILED_OR_UNKNOWN'
-        q = app_to_urdf(**estimate_to_app(d))
-        lid = 0.058 if d.get('state') == 'IN_ROBOT' else 0.0
+        angles = estimate_to_app(d)
+        q = app_to_urdf(**angles)
+        pose = display_pose(0.) if angles == STOW_VISUAL else display_pose(1., angles)
         display = JointState(); display.header = deepcopy(m.header)
-        display.name = [*q, 'shoulder_lift', 'shoulder_yaw', 'arm_lid']
-        display.position = [*q.values(), 0., 0., lid]
+        display.name = list(pose)
+        display.position = list(pose.values())
+        with self.sample_lock:
+            history = d.get('history') or []
+            if not usable:
+                self.display_started = None
+            elif (self.display_started is None and history and
+                  history[-1]['method'] in ('app_arm_out_compartment', 'app_start_program') and
+                  history[-1]['effect'] == 'COMMAND_DERIVED_ANCHOR' and
+                  d['state'] == 'WORKING_POS' and not same_update):
+                self.display_started = time.monotonic()
         if usable:
             # Only the three arm joints have even heuristic uncertainty in ArmEstimate.
             m.joints = JointState(header=deepcopy(m.header), name=list(q)[:3], position=list(q.values())[:3])

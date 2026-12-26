@@ -35,6 +35,16 @@
 
   <link name="base_footprint"/>
   <link name="base_link">
+    <!-- Visual compartment floor beneath the open CAD shell, matching MuJoCo. -->
+    <visual name="bay_left"><origin xyz="0.1 0.125 0.047"/><geometry><box size="0.158 0.002 0.066"/></geometry><material name="moving"/></visual>
+    <visual name="bay_right"><origin xyz="0.1 -0.125 0.047"/><geometry><box size="0.158 0.002 0.066"/></geometry><material name="moving"/></visual>
+    <visual name="bay_rear"><origin xyz="0.022 0 0.047"/><geometry><box size="0.002 0.250 0.066"/></geometry><material name="moving"/></visual>
+    <visual name="bay_front"><origin xyz="0.184 0 0.047"/><geometry><box size="0.002 0.250 0.066"/></geometry><material name="moving"/></visual>
+    <visual name="rim_front"><origin xyz="0.1765 0 0.0835"/><geometry><box size="0.004 0.242 0.027"/></geometry><material name="moving"/></visual>
+    <visual name="rim_rear"><origin xyz="0.116 0 0.0835"/><geometry><box size="0.003 0.242 0.027"/></geometry><material name="moving"/></visual>
+    <visual name="rim_left"><origin xyz="0.145 0.122 0.085"/><geometry><box size="0.066 0.003 0.030"/></geometry><material name="moving"/></visual>
+    <visual name="rim_right"><origin xyz="0.145 -0.122 0.085"/><geometry><box size="0.066 0.003 0.030"/></geometry><material name="moving"/></visual>
+    <visual name="bay_floor"><origin xyz="0.096 0 0.014"/><geometry><cylinder radius="0.161" length="0.002"/></geometry><material name="moving"/></visual>
     <visual><geometry><mesh filename="package://z70_description/meshes/cad/cad_body.stl"/></geometry><material name="body"/></visual>
     <visual><geometry><mesh filename="package://z70_description/meshes/cad/cad_wheels.stl"/></geometry><material name="moving"/></visual>
     <visual><geometry><mesh filename="package://z70_description/meshes/cad/cad_mops.stl"/></geometry><material name="moving"/></visual>
@@ -78,17 +88,30 @@
   <link name="arm_compartment_lid">
     <visual><geometry><mesh filename="package://z70_description/meshes/cad/cad_lid.stl"/></geometry><material name="moving"/></visual>
   </link>
-  <joint name="arm_lid" type="prismatic">
+  <joint name="arm_lid_base_mount" type="fixed">
     <parent link="base_link"/><child link="arm_lid_base"/>
+  </joint>
+  <joint name="arm_lid" type="prismatic">
+    <parent link="arm_lid_base"/><child link="arm_compartment_lid"/>
+    <origin xyz="0.0348 0 0.0986"/>
     <axis xyz="1 0 0"/>
     <limit lower="0" upper="0.06" effort="1" velocity="1"/>
   </joint>
-  <joint name="arm_lid_base_mount" type="fixed">
-    <parent link="arm_lid_base"/><child link="arm_compartment_lid"/>
-    <origin xyz="0.0348 0 0.0966"/>
-  </joint>
 
   <!-- Lift brings the shoulder up from the side. Yaw then turns the raised arm from sideways to forward. -->
+  <link name="shoulder_guide_link"/>
+  <joint name="shoulder_slide_x" type="prismatic">
+    <parent link="arm_vendor_frame"/><child link="shoulder_guide_link"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-0.0025" upper="0" effort="5" velocity="1"/>
+  </joint>
+  <link name="shoulder_slide_link"/>
+  <joint name="shoulder_slide_y" type="prismatic">
+    <parent link="shoulder_guide_link"/><child link="shoulder_slide_link"/>
+    <origin xyz="${sh_x} ${sh_y} ${sh_z - 0.070}"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-0.007" upper="0" effort="5" velocity="1"/>
+  </joint>
   <link name="shoulder_lift_link"/>
   <link name="shoulder_yaw_link">
     <visual><geometry><mesh filename="package://z70_description/meshes/cad/cad_shoulder_mount.stl"/></geometry><material name="moving"/></visual>
@@ -101,31 +124,28 @@
             rpy="0 0 ${cal['arm_yaw_deg'] * pi / 180}"/>
   </joint>
   <joint name="shoulder_lift" type="revolute">
-    <parent link="arm_vendor_frame"/><child link="shoulder_lift_link"/>
-    <origin xyz="0.0377 -0.0177 0.0716"/>
-    <axis xyz="-1 0 0"/>
+    <parent link="shoulder_slide_link"/><child link="shoulder_lift_link"/>
+    <axis xyz="1 0 0"/>
     <limit lower="0" upper="${pi/2}" effort="5" velocity="1"/>
   </joint>
   <joint name="shoulder_yaw" type="revolute">
     <parent link="shoulder_lift_link"/><child link="shoulder_yaw_link"/>
-    <origin xyz="${sh_x - 0.0377} ${sh_y + 0.0177} ${sh_z - 0.0716}"/>
+    <origin xyz="0 0 0.070"/>
     <axis xyz="0 0 1"/>
     <limit lower="${-pi/2}" upper="${pi/2}" effort="5" velocity="1"/>
   </joint>
   <joint name="arm_shoulder_mount" type="fixed">
-    <parent link="arm_vendor_frame"/><child link="arm_shoulder_link"/>
-    <!-- Yaw 0 is the straight unstow estimate, arm in the forward plane. -->
-    <origin xyz="${sh_x} ${sh_y} ${sh_z}" rpy="0 0 0"/>
+    <parent link="shoulder_yaw_link"/><child link="arm_shoulder_link"/>
   </joint>
 
   <link name="arm_link1">
-    <visual><geometry><mesh filename="package://z70_description/meshes/cad/cad_link1.stl"/></geometry><material name="moving"/></visual>
+    <visual><geometry><mesh filename="package://z70_description/meshes/cad/cad_link1_clearance.stl"/></geometry><material name="moving"/></visual>
   </link>
   <joint name="m3_joint" type="revolute">
     <parent link="arm_shoulder_link"/><child link="arm_link1"/>
     <origin rpy="0 ${-cal['measured_M3_offset_deg']*pi/180} 0"/>
     <axis xyz="0 1 0"/>
-    <limit lower="${-pi}" upper="0" effort="5" velocity="1"/>
+    <limit lower="${-269*pi/180}" upper="0" effort="5" velocity="1"/>
   </joint>
 
   <link name="arm_link2">
@@ -135,7 +155,7 @@
     <parent link="arm_link1"/><child link="arm_link2"/>
     <origin xyz="${l1} 0 0" rpy="0 ${cal['measured_M3_offset_deg']*pi/180} 0"/>
     <axis xyz="0 1 0"/>
-    <limit lower="${10*pi/180}" upper="${145*pi/180}" effort="5" velocity="1"/>
+    <limit lower="${10*pi/180}" upper="${173*pi/180}" effort="5" velocity="1"/>
   </joint>
 
   <link name="gripper_camera_link">
@@ -154,7 +174,7 @@
 
   <link name="arm_wrist_link">
     <visual>
-      <geometry><mesh filename="package://z70_description/meshes/cad/cad_hand.stl"/></geometry>
+      <geometry><mesh filename="package://z70_description/meshes/cad/cad_hand_clearance.stl"/></geometry>
       <material name="moving"/>
     </visual>
     <xacro:arm_wrist_link_collisions/>
@@ -199,8 +219,8 @@
       <mimic joint="m6_${side}_joint" multiplier="${2*hand['opening_ratio']}" offset="0"/>
     </joint>
   </xacro:macro>
-  <xacro:jaw side="left" sign="1" mesh="cad_jaw_left.stl" x="0.0515" y="0.0106" z="0.0041"/>
-  <xacro:jaw side="right" sign="-1" mesh="cad_jaw_right.stl" x="0.0515" y="-0.0101" z="0.0041"/>
+  <xacro:jaw side="left" sign="1" mesh="cad_jaw_left_clearance.stl" x="0.0515" y="0.0106" z="0.0041"/>
+  <xacro:jaw side="right" sign="-1" mesh="cad_jaw_right_clearance.stl" x="0.0515" y="-0.0101" z="0.0041"/>
 
   <!-- Underside DICT_4X4_1000 ID 68 marker (15 mm black square, 20 mm white border). -->
   <link name="pincher_marker_68">

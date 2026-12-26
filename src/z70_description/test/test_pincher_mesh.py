@@ -21,7 +21,7 @@ import xacro
 import yaml
 from z70_description import arm_model as g
 from z70_description.arm_model import rpy
-from z70_driver.driver import app_to_urdf
+from z70_driver.driver import app_to_urdf, display_pose
 from z70_manipulation import planner
 from z70_manipulation.node import rotation as quat_matrix
 
@@ -180,7 +180,7 @@ def test_display_has_fiducial_cells_underside_collar_and_finger_pivots():
              if v.find('geometry/box') is not None and abs(float(v.find('geometry/box').get('size').split()[0]) - .0025) < 1e-6]
     assert len(cells) >= 6, 'ID68 is a pattern, not a blank square'
     shell = ROBOT.find("link[@name='arm_wrist_link']").find('visual/geometry/mesh')
-    assert shell is not None and shell.get('filename') and 'cad_hand.stl' in shell.get('filename')
+    assert shell is not None and shell.get('filename') and 'cad_hand_clearance.stl' in shell.get('filename')
 
 
 def test_open_fingers_spread_sideways_and_never_cross_the_midplane():
@@ -239,7 +239,7 @@ def test_open_second_assembly_uses_the_copied_wrist(m5):
 def test_first_segment_uses_the_copied_link_length():
     joint_origin = ROBOT.find("joint[@name='m4_joint']/origin").get('xyz').split()
     assert float(joint_origin[0]) == pytest.approx(0.1772, abs=1e-4)
-    mesh = ROBOT.find("link[@name='arm_link1']").find("visual/geometry/mesh[@filename='package://z70_description/meshes/cad/cad_link1.stl']")
+    mesh = ROBOT.find("link[@name='arm_link1']").find("visual/geometry/mesh[@filename='package://z70_description/meshes/cad/cad_link1_clearance.stl']")
     assert mesh is not None
 
 
@@ -292,6 +292,7 @@ def tf_robot(tmp_path_factory):
 
 def publish_and_lookup(tf_robot, angles, *frames):
     node, buffer, publisher, process = tf_robot
+    angles = {**display_pose(1.), **angles}
     msg = JointState(name=list(angles), position=list(angles.values()))
     started = node.get_clock().now()
     deadline = time.monotonic() + 8
@@ -411,7 +412,8 @@ def test_cad_urdf_planner_mujoco_full_joint_sweep_agreement():
         'jaw_left', 'jaw_right', 'pincher_marker_68',
     )
 
-    for deployed in (False, True):
+    for phase in (0., .08, .3, .55, .78, .96, 1.):
+        deployed = phase == 1.
         for base_pose in ((0.0, 0.0, 0.0), (0.35, -0.20, 0.45), (-0.15, 0.40, -1.10)):
             bx, by, byaw = base_pose
             cb, sb = math.cos(byaw), math.sin(byaw)
@@ -421,7 +423,7 @@ def test_cad_urdf_planner_mujoco_full_joint_sweep_agreement():
                 [0.0, 0.0, 1.0, 0.0],
                 [0.0, 0.0, 0.0, 1.0],
             ])
-            states = [(90.0, 170.0, 0.0, 0.0)] if not deployed else [
+            states = [g.deploy_pose(phase)[4:]] if not deployed else [
                 (m3, m4, m5, m6)
                 for m3 in (95.0, 150.0, 195.0, 240.0, 265.0)
                 for m4 in (36.0, 75.0, 115.0, 165.0)
@@ -429,29 +431,30 @@ def test_cad_urdf_planner_mujoco_full_joint_sweep_agreement():
                 for m6 in (0.0, 45.0, 90.0)
             ]
             for st in states:
-                w.deployed = deployed
+                w.set_deploy_phase(phase)
                 w.pose = list(base_pose)
                 w.joints = dict(m3=st[0], m4=st[1], m5=st[2], m6=st[3])
                 w._sync_kinematics()
                 mujoco.mj_forward(w.model, w.data)
 
                 active = w._active_joints()
-                q = app_to_urdf(*active)
-                q['arm_lid'] = 0.0 if deployed else 0.058
+                q = display_pose(phase, w.joints if deployed else None)
                 uf = all_urdf_frames(q)
 
-                sh, el, wr, gr = g.cad_forward(active)
-                T_hand = g.hand_pose(active)
-                assert np.linalg.norm(uf['arm_shoulder_link'][:3, 3] - sh) < 5e-4
-                assert np.linalg.norm(uf['arm_link2'][:3, 3] - el) < 5e-4
-                assert np.linalg.norm(uf['arm_wrist_link'][:3, 3] - wr) < 5e-4
-                assert np.linalg.norm(T_hand[:3, 3] - wr) < 1e-9
-                assert np.allclose(uf['arm_wrist_link'][:3, :3], T_hand[:3, :3], atol=1e-6)
-                assert np.allclose(planner.operational_point(active), gr, atol=1e-9)
+                # Planner assumes the deployed pedestal. Check moving links against MuJoCo below.
+                if deployed:
+                    sh, el, wr, gr = g.cad_forward(active)
+                    T_hand = g.hand_pose(active)
+                    assert np.linalg.norm(uf['arm_shoulder_link'][:3, 3] - sh) < 5e-4
+                    assert np.linalg.norm(uf['arm_link2'][:3, 3] - el) < 5e-4
+                    assert np.linalg.norm(uf['arm_wrist_link'][:3, 3] - wr) < 5e-4
+                    assert np.linalg.norm(T_hand[:3, 3] - wr) < 1e-9
+                    assert np.allclose(uf['arm_wrist_link'][:3, :3], T_hand[:3, :3], atol=1e-6)
+                    assert np.allclose(planner.operational_point(active), gr, atol=1e-9)
 
-                cam_p, cam_R = planner.camera_pose(active[:3])
-                assert np.linalg.norm(uf['gripper_camera_optical_frame'][:3, 3] - cam_p) < 5e-4
-                assert np.allclose(uf['gripper_camera_optical_frame'][:3, :3], cam_R, atol=1e-6)
+                    cam_p, cam_R = planner.camera_pose(active[:3])
+                    assert np.linalg.norm(uf['gripper_camera_optical_frame'][:3, 3] - cam_p) < 5e-4
+                    assert np.allclose(uf['gripper_camera_optical_frame'][:3, :3], cam_R, atol=1e-6)
 
                 for bname in body_names:
                     bid = mujoco.mj_name2id(w.model, mujoco.mjtObj.mjOBJ_BODY, bname)
@@ -473,3 +476,27 @@ def test_cad_urdf_planner_mujoco_full_joint_sweep_agreement():
                     assert pos_err < 5e-4, f'camera {cname} pos_err={pos_err}'
                     assert rot_err < 2e-3, f'camera {cname} rot_err={rot_err}'
 
+
+
+def test_display_mount_has_no_detached_fasteners():
+    cad = PACKAGE / 'meshes' / 'cad'
+    mesh = ROBOT.find("link[@name='shoulder_yaw_link']/visual/geometry/mesh")
+    mount = cad / Path(mesh.get('filename')).name
+    assert list(cad.glob('cad_shoulder_mount*.stl')) == [mount]
+    facets = triangles(mount) * 1000
+    assert len(facets) == 3295
+    for y in (2.58, 38.16):
+        for z in (-99.4, -88.3):
+            inside = (abs(facets[:, :, 1] - y) < .4) & (abs(facets[:, :, 2] - z) < 2.3)
+            assert not inside.all(axis=1).any()
+
+
+def test_clearance_copies_match_generator_and_keep_all_facets():
+    import runpy
+    generator = runpy.run_path(str(PACKAGE / 'meshes/fit_deployment.py'))
+    for part in generator['PARTS']:
+        source = (PACKAGE / 'meshes/cad' / f'cad_{part}.stl').read_bytes()
+        derived = (PACKAGE / 'meshes/cad' / f'cad_{part}_clearance.stl').read_bytes()
+        assert derived == generator['fit'](part, source)
+        assert derived[:84] == source[:84] and len(derived) == len(source)
+        assert derived != source

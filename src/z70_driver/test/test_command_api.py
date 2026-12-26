@@ -358,7 +358,7 @@ def test_real_rsp_tf_remains_complete_while_typed_arm_estimate_tracks_planning_v
         wait_for(lambda: buffer.can_transform('base_footprint', 'arm_wrist_link', Time()) and
                          buffer.can_transform('base_footprint', 'jaw_left', Time()) and
                          buffer.can_transform('base_footprint', 'arm_compartment_lid', Time()) and bool(joints))
-        assert set(joints[-1].name) == {'m3_joint', 'm4_joint', 'm5_joint', 'm6_left_joint', 'm6_right_joint', 'shoulder_lift', 'shoulder_yaw', 'arm_lid'}
+        assert set(joints[-1].name) == {'m3_joint', 'm4_joint', 'm5_joint', 'm6_left_joint', 'm6_right_joint', 'shoulder_slide_x', 'shoulder_slide_y', 'shoulder_lift', 'shoulder_yaw', 'arm_lid'}
         reply = resolved(service(system, SetArmAnchor, '/z70/arm/anchor', SetArmAnchor.Request(anchor=2)))
         assert reply.estimate.validity.value == 1 and reply.estimate.source == 3
         assert reply.estimate.joints.name == ['m3_joint', 'm4_joint', 'm5_joint']
