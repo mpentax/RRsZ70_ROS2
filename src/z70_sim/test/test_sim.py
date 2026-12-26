@@ -372,6 +372,12 @@ def test_sim_server_and_ros_driver_integration(tmp_path: Path):
         # Deploy arm via driver_rpc and switch to gripper camera via SelectCamera
         driver.driver_rpc('app_pick_up_enter_exit', {'flag': 2}, 3000)
         driver.driver_rpc('app_arm_out_compartment', {}, 3000)
+        wait_for(lambda: driver.display_started is not None)
+        assert server.world.status_dict()['grab_status'] == 1
+        assert server.world.handle_rpc('app_change_camera', {'flag': 1})[0] == 'vendor_error'
+        wait_for(lambda: server.world.status_dict()['grab_status'] == 3, seconds=12.)
+        wait_for(lambda: driver.display_started is None)
+
         def select_gripper():
             try:
                 obs.select('gripper')

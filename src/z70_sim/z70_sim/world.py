@@ -171,6 +171,9 @@ def encode_v1_map(
     return raw + hashlib.sha1(raw).digest()
 
 
+REACH_LIMIT_M = 0.367
+
+
 class SimWorld:
     """Thread-safe MuJoCo world & Roborock Saros Z70 firmware emulator."""
 
@@ -183,9 +186,11 @@ class SimWorld:
         step_loss_prob: float = 0.0,
         inject_latency: bool = False,
         rng_seed: int = 0,
+        realtime_deploy: bool = False,
     ):
         if sim_profile not in ('sim_oracle', 'sim_z70', 'sim_stress'):
             raise ValueError(f'Unknown sim_profile: {sim_profile}')
+        self.realtime_deploy = realtime_deploy
         self.lock = threading.RLock()
         self.map_preset = map_preset
         self.sim_profile = sim_profile
@@ -235,10 +240,9 @@ class SimWorld:
         self.model = mujoco.MjModel.from_xml_string(self.xml)
         self.data = mujoco.MjData(self.model)
         self.scn_option = mujoco.MjvOption()
-        self.scn_option.geomgroup[2] = 0
-        self.scn_option_marker = mujoco.MjvOption()
-        self.scn_option_marker.geomgroup[2] = 1
-        self.scn_option_marker.geomgroup[1] = 0
+        # Visibility follows physical occlusion in both cameras, including ID68.
+        self.scn_option.geomgroup[:] = 1
+
         self._renderer_front: mujoco.Renderer | None = None
         self._renderer_gripper: mujoco.Renderer | None = None
         self._render_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='z70_sim_render')
@@ -254,12 +258,13 @@ class SimWorld:
 
         C_grip, R_grip_mount = planner.CAD_MOUNT
         if self.sim_profile in ('sim_z70', 'sim_stress'):
-            # Center gripper lens symmetrically between jaw_left/jaw_right (y=0) slightly behind jaw roots (x=0.032)
-            # and apply calibrated mount orientation + downward pitch matching real Z70 WORKING_POS gripper view.
-            C_grip = np.array([0.032, 0.0, float(C_grip[2])])
+            # Place gripper optical center at the clear underside lens face (y=0, x=0.046, z=-0.016)
+            # so open jaws (90 deg) stay clear of the top edge and closed jaws (0 deg) show just the tip edges,
+            # matching real Z70 gripper camera framing without mesh clipping.
+            C_grip = np.array([0.046, 0.0, -0.016])
             R_grip_mount = R_grip_mount + np.array([
                 math.radians(float(self.cal.get('gripper_roll_deg', 0.0))),
-                math.radians(float(self.cal.get('gripper_pitch_down_deg', 0.0)) + 6.0),
+                math.radians(float(self.cal.get('gripper_pitch_down_deg', 0.0)) + 2.0),
                 math.radians(float(self.cal.get('gripper_yaw_deg', 0.0))),
             ])
         R_grip_opt = hand.rpy(R_grip_mount) @ np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
@@ -332,6 +337,7 @@ class SimWorld:
     <headlight ambient="0.80 0.80 0.80" diffuse="0.22 0.22 0.22" specular="0 0 0"/>
   </visual>
   <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.88 0.90 0.93" rgb2="0.74 0.78 0.84" width="128" height="128"/>
     <texture name="floor_tex" type="2d" file="{self.floor_tex_path}"/>
     <material name="floor_mat" texture="floor_tex" texrepeat="2 2" texuniform="true" reflectance="0" specular="0"/>
     <material name="wall_mat" rgba="0.86 0.86 0.84 1" reflectance="0" specular="0"/>
@@ -347,11 +353,11 @@ class SimWorld:
     <mesh name="cad_spinners" file="cad_spinners.stl"/>
     <mesh name="cad_lenses" file="cad_lenses.stl"/>
     <mesh name="cad_shoulder_mount" file="cad_shoulder_mount.stl"/>
-    <mesh name="cad_link1" file="cad_link1.stl"/>
+    <mesh name="cad_link1" file="cad_link1_clearance.stl"/>
     <mesh name="cad_link2" file="cad_link2.stl"/>
-    <mesh name="cad_hand" file="cad_hand.stl"/>
-    <mesh name="cad_jaw_left" file="cad_jaw_left.stl"/>
-    <mesh name="cad_jaw_right" file="cad_jaw_right.stl"/>
+    <mesh name="cad_hand" file="cad_hand_clearance.stl"/>
+    <mesh name="cad_jaw_left" file="cad_jaw_left_clearance.stl"/>
+    <mesh name="cad_jaw_right" file="cad_jaw_right_clearance.stl"/>
   </asset>
   <worldbody>
     <light pos="0 0 2.5" dir="0 0 -1" diffuse="0.22 0.22 0.22" directional="true" castshadow="false"/>
@@ -367,6 +373,16 @@ class SimWorld:
       <joint name="base_y" type="slide" axis="0 1 0"/>
       <joint name="base_yaw" type="hinge" axis="0 0 1"/>
       <geom name="chassis_visual" type="mesh" mesh="cad_body" material="body_mat" contype="0" conaffinity="0"/>
+      <!-- CAD shell is open beneath the sliding cover. Visual only, inside the chassis. -->
+      <geom name="bay_floor" type="cylinder" pos="0.096 0 0.014" size="0.161 0.001" material="dark_mat" contype="0" conaffinity="0"/>
+      <geom name="bay_left" type="box" pos="0.1 0.125 0.047" size="0.079 0.001 0.033" material="dark_mat" contype="0" conaffinity="0"/>
+      <geom name="bay_right" type="box" pos="0.1 -0.125 0.047" size="0.079 0.001 0.033" material="dark_mat" contype="0" conaffinity="0"/>
+      <geom name="bay_rear" type="box" pos="0.022 0 0.047" size="0.001 0.125 0.033" material="dark_mat" contype="0" conaffinity="0"/>
+      <geom name="bay_front" type="box" pos="0.184 0 0.047" size="0.001 0.125 0.033" material="dark_mat" contype="0" conaffinity="0"/>
+      <geom name="rim_front" type="box" pos="0.1765 0 0.0835" size="0.002 0.121 0.0135" material="dark_mat" contype="0" conaffinity="0"/>
+      <geom name="rim_rear" type="box" pos="0.116 0 0.0835" size="0.0015 0.121 0.0135" material="dark_mat" contype="0" conaffinity="0"/>
+      <geom name="rim_left" type="box" pos="0.145 0.122 0.085" size="0.033 0.0015 0.015" material="dark_mat" contype="0" conaffinity="0"/>
+      <geom name="rim_right" type="box" pos="0.145 -0.122 0.085" size="0.033 0.0015 0.015" material="dark_mat" contype="0" conaffinity="0"/>
       <geom name="bumper_visual" type="mesh" mesh="cad_bumper_front" material="dark_mat" contype="0" conaffinity="0"/>
       <geom name="bumper_rear_visual" type="mesh" mesh="cad_bumper_rear" material="dark_mat" contype="0" conaffinity="0"/>
       <geom name="wheels_visual" type="mesh" mesh="cad_wheels" material="dark_mat" contype="0" conaffinity="0"/>
@@ -374,9 +390,9 @@ class SimWorld:
       <geom name="spinners_visual" type="mesh" mesh="cad_spinners" material="dark_mat" contype="0" conaffinity="0"/>
       <geom name="lenses_visual" type="mesh" mesh="cad_lenses" material="dark_mat" contype="0" conaffinity="0"/>
       <body name="arm_lid_base" pos="0 0 0">
-        <joint name="arm_lid" type="slide" axis="1 0 0"/>
         <geom name="lid_base_visual" type="mesh" mesh="cad_lid_base" material="dark_mat" contype="0" conaffinity="0"/>
-        <body name="arm_compartment_lid" pos="0.0348 0 0.0966">
+        <body name="arm_compartment_lid" pos="0.0348 0 0.0986">
+          <joint name="arm_lid" type="slide" axis="1 0 0"/>
           <geom name="lid_visual" type="mesh" mesh="cad_lid" material="dark_mat" contype="0" conaffinity="0"/>
         </body>
       </body>
@@ -387,7 +403,10 @@ class SimWorld:
 
       <body name="arm_vendor_frame" pos="{vendor_pos}" xyaxes="{vendor_xy}">
         <body name="arm_shoulder_link" pos="{sh_pos}">
-          <joint name="shoulder_lift" type="slide" axis="0 0 1"/>
+          <joint name="shoulder_slide_x" type="slide" axis="1 0 0"/>
+          <joint name="shoulder_slide_y" type="slide" axis="0 1 0"/>
+          <joint name="shoulder_roll" type="hinge" axis="1 0 0" pos="0 0 -0.070"/>
+          <joint name="shoulder_yaw" type="hinge" axis="0 0 1"/>
           <geom name="shoulder_mount_visual" type="mesh" mesh="cad_shoulder_mount" material="dark_mat" contype="0" conaffinity="0"/>
           <body name="arm_link1" pos="0 0 0" xyaxes="{m3_xy}">
             <inertial pos="{l1 / 2} 0 0" mass="0.18" diaginertia="0.0005 0.0005 0.0002"/>
@@ -445,6 +464,10 @@ class SimWorld:
             self.in_returning = 0
             self.deployed = False
             self.deploy_phase = 0.0
+            self._deploy_started = None
+            self.last_arm_result = 'reset'
+            self.last_grasp = {}
+            self.rc_active = False
             self.grab_mode = 0
             self.gripped_object = None
             self.gripped_local_offset = np.zeros(3)
@@ -478,11 +501,20 @@ class SimWorld:
 
     def _active_joints(self) -> tuple[float, float, float, float]:
         if not self.deployed or self.joints['m3'] < LIMITS['m3'][0]:
-            return (90.0, 170.0, 0.0, 0.0)
+            return hand.deploy_pose(self.deploy_phase)[4:]
         return (self.joints['m3'], self.joints['m4'], self.joints['m5'], self.joints['m6'])
 
     def _world_hand_pose(self) -> np.ndarray:
+        if not self.deployed:
+            # The fixed-pedestal planner does not model the slide, roll or yaw.
+            wrist = self.data.body('arm_wrist_link')
+            pose = np.eye(4)
+            pose[:3, :3] = wrist.xmat.reshape(3, 3)
+            pose[:3, 3] = wrist.xpos
+            return pose
         T_base_hand = hand.hand_pose(self._active_joints())
+        # Apply the profile offset to the entire wrist frame, as in the MJCF.
+        T_base_hand[1, 3] += self.jaw_lateral_offset_m
         x, y, yaw = self.pose
         c, s = math.cos(yaw), math.sin(yaw)
         T_world_base = np.array(
@@ -495,52 +527,63 @@ class SimWorld:
         )
         return T_world_base @ T_base_hand
 
-    # Keyframes matching real Saros Z70 deployment video (water-square-leaf.mov frames 12..18):
-    # (phase, arm_lid_m, shoulder_lift_m, m3_deg, m4_deg, m5_deg, m6_deg)
-    DEPLOY_KEYFRAMES: tuple[tuple[float, float, float, float, float, float, float], ...] = (
-        (0.00, 0.058, -0.055,  90.0, 170.0, 0.0,  0.0),  # stowed inside compartment, lid closed
-        (0.22, 0.000, -0.045,  90.0, 170.0, 0.0,  0.0),  # lid slides back, bay opens
-        (0.45, 0.000,  0.000, 118.0, 155.0, 0.0,  0.0),  # shoulder tower rises, link1 pitches up, link2 tucked
-        (0.75, 0.000,  0.000, 138.0, 115.0, 0.0, 90.0),  # link2 unfolds upright, ID68 faces forward, jaws open
-        (1.00, 0.000,  0.000, 150.0,  45.0, 0.0, 90.0),  # WORKING_POS: link1 back, link2 horizontal forward
-    )
+    DEPLOY_KEYFRAMES = hand.DEPLOY_KEYFRAMES
 
     def set_deploy_phase(self, phase: float) -> dict[str, float]:
-        """Interpolate the staged arm deployment animation (0.0=stowed .. 1.0=WORKING_POS)."""
-        t = max(0.0, min(1.0, float(phase)))
+        """Seek manually without letting camera refreshes advance the clock."""
         with self.lock:
-            self.deploy_phase = t
-            kfs = self.DEPLOY_KEYFRAMES
-            lo, hi = kfs[0], kfs[-1]
-            for a, b in zip(kfs, kfs[1:]):
-                if a[0] <= t <= b[0]:
-                    lo, hi = a, b
-                    break
-            u = 0.0 if hi[0] == lo[0] else (t - lo[0]) / (hi[0] - lo[0])
-            vals = [lo[i] + u * (hi[i] - lo[i]) for i in range(1, 7)]
-            self.deployed = t >= 0.999
-            self.joints = {'m3': vals[2], 'm4': vals[3], 'm5': vals[4], 'm6': vals[5]}
-            self.data.qpos[self._joint_qpos_adr('base_x')] = self.pose[0]
-            self.data.qpos[self._joint_qpos_adr('base_y')] = self.pose[1]
-            self.data.qpos[self._joint_qpos_adr('base_yaw')] = self.pose[2]
-            self.data.qpos[self._joint_qpos_adr('arm_lid')] = vals[0]
-            self.data.qpos[self._joint_qpos_adr('shoulder_lift')] = vals[1]
-            q = app_to_urdf(vals[2], vals[3], vals[4], vals[5])
-            self.data.qpos[self._joint_qpos_adr('m3_joint')] = q['m3_joint']
-            self.data.qpos[self._joint_qpos_adr('m4_joint')] = q['m4_joint']
-            self.data.qpos[self._joint_qpos_adr('m5_joint')] = q['m5_joint']
-            opening = float(self.hand_cfg['opening_ratio']) * 2.0
-            self.data.qpos[self._joint_qpos_adr('jaw_left_joint')] = q['m6_left_joint'] * opening
-            self.data.qpos[self._joint_qpos_adr('jaw_right_joint')] = q['m6_right_joint'] * opening
-            mujoco.mj_forward(self.model, self.data)
-            return {'phase': t, 'arm_lid': vals[0], 'shoulder_lift': vals[1], **self.joints}
+            self._deploy_started = None
+            self._apply_phase(phase)
+            self._sync_kinematics()
+            lid, _, roll, yaw, *_ = hand.deploy_pose(self.deploy_phase)
+            return dict(phase=self.deploy_phase, arm_lid=lid, shoulder_roll_deg=roll,
+                        shoulder_yaw_deg=yaw, **self.joints)
+
+    def _apply_phase(self, phase):
+        self.deploy_phase = max(0., min(1., phase))
+        self.deployed = self.deploy_phase == 1.
+        angles = hand.deploy_pose(self.deploy_phase)[4:]
+        self.joints = dict(zip(('m3', 'm4', 'm5', 'm6'), angles))
+        if self.deployed:
+            self._deploy_started = None
+
+    def _deploy(self):
+        if self._deploy_started is not None or self.deployed:
+            return
+        self.grab_mode = self.grab_mode or 1
+        self.robot_state = 39
+        if self.realtime_deploy:
+            self._deploy_started = time.monotonic()
+            self._apply_phase(0.)
+        else:
+            # Offline rollouts start recording actions after deployment.
+            self._apply_phase(1.)
+
+    def _stow(self):
+        self._deploy_started = None
+        self.deploy_phase = 0.
+        self.deployed = False
+        self.gripped_object = None
+        self.joints = dict(POSES['IN_ROBOT'])
+
+    def _advance_deploy(self):
+        if self._deploy_started is not None:
+            self._apply_phase((time.monotonic() - self._deploy_started) / hand.DEPLOY_SECONDS)
+            self._sync_kinematics()
 
     def _sync_kinematics(self) -> None:
         self.data.qpos[self._joint_qpos_adr('base_x')] = self.pose[0]
         self.data.qpos[self._joint_qpos_adr('base_y')] = self.pose[1]
         self.data.qpos[self._joint_qpos_adr('base_yaw')] = self.pose[2]
-        self.data.qpos[self._joint_qpos_adr('arm_lid')] = 0.0 if self.deployed else 0.058
-        self.data.qpos[self._joint_qpos_adr('shoulder_lift')] = 0.0 if self.deployed else -0.055
+        lid, slide, roll, yaw, *_ = hand.deploy_pose(1. if self.deployed else self.deploy_phase)
+        self.data.qpos[self._joint_qpos_adr('arm_lid')] = lid
+        # The parity profile's working wrist offset must not translate the stow bay.
+        if not self.deployed:
+            slide -= self.jaw_lateral_offset_m * min(1., max(0., (.66 - self.deploy_phase) / .22))
+        self.data.qpos[self._joint_qpos_adr('shoulder_slide_x')] = hand.turret_clearance(yaw)
+        self.data.qpos[self._joint_qpos_adr('shoulder_slide_y')] = slide
+        self.data.qpos[self._joint_qpos_adr('shoulder_roll')] = math.radians(roll)
+        self.data.qpos[self._joint_qpos_adr('shoulder_yaw')] = math.radians(yaw)
         q = app_to_urdf(*self._active_joints())
         self.data.qpos[self._joint_qpos_adr('m3_joint')] = q['m3_joint']
         self.data.qpos[self._joint_qpos_adr('m4_joint')] = q['m4_joint']
@@ -559,12 +602,13 @@ class SimWorld:
         mujoco.mj_forward(self.model, self.data)
 
     def common_status(self) -> int:
-        action_bits = 3 if self.deployed else 0
+        action_bits = 3 if self.deployed else int(self._deploy_started is not None or self.deploy_phase > 0)
         mode_bits = self.grab_mode & 0x3
         return (50178 & ~0xFC0) | (action_bits << 6) | (mode_bits << 10)
 
     def status_dict(self) -> dict[str, Any]:
         with self.lock:
+            self._advance_deploy()
             cs = self.common_status()
             return dict(
                 state=self.robot_state,
@@ -588,19 +632,20 @@ class SimWorld:
                 active = self.camera
             else:
                 active = camera or self.camera
-            self._sync_kinematics()
+            if self._deploy_started is None:
+                self._sync_kinematics()
+            else:
+                self._advance_deploy()
             if active == 'front':
                 if self._renderer_front is None:
                     self._renderer_front = mujoco.Renderer(self.model, height=1200, width=1600)
                 renderer, maps, w, h = self._renderer_front, self.front_maps, 1600, 1200
-                opt = self.scn_option_marker if self.deployed else self.scn_option
             else:
                 if self._renderer_gripper is None:
                     self._renderer_gripper = mujoco.Renderer(self.model, height=896, width=1600)
                 renderer, maps, w, h = self._renderer_gripper, self.gripper_maps, 1600, 896
-                opt = self.scn_option
             assert renderer is not None
-            renderer.update_scene(self.data, camera=active, scene_option=opt)
+            renderer.update_scene(self.data, camera=active, scene_option=self.scn_option)
             bgr = cv2.cvtColor(renderer.render(), cv2.COLOR_RGB2BGR)
             distorted = cv2.remap(bgr, maps[0], maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
             ok, buf = cv2.imencode('.jpg', distorted, [cv2.IMWRITE_JPEG_QUALITY, 94])
@@ -626,12 +671,59 @@ class SimWorld:
             pass
         self._render_pool.shutdown(wait=False)
 
+    def _apply_arm_target(self, candidate):
+        """Keep RPC acknowledgement separate from the simulated joint estimate."""
+        if not self.deployed:
+            self.last_arm_result = 'stowed'
+        elif self.enforce_rc_arm_exclusion and self.rc_active:
+            self.last_arm_result = 'rc_active'
+        elif candidate is None:
+            self.last_arm_result = 'unreachable'
+        elif candidate == self.joints:
+            self.last_arm_result = 'no_change'
+        else:
+            x, y = vendor_forward(candidate['m3'], candidate['m4'])[1]
+            old_x = vendor_forward(self.joints['m3'], self.joints['m4'])[1][0]
+            fault = vendor_check(candidate['m3'], candidate['m4'], candidate['m5'])
+            if fault == 'FAULT_GROUND_COLLISION' and y >= 0.0:
+                fault = 'SUCCESS'
+            if x > REACH_LIMIT_M and x > old_x:
+                self.last_arm_result = 'reach_limit'
+            elif self.sim_profile != 'sim_oracle' and fault != 'SUCCESS':
+                self.last_arm_result = fault
+            elif self.step_loss_prob and self._rng.random() < self.step_loss_prob:
+                self.last_arm_result = 'step_loss'
+            else:
+                self.joints.update(candidate)
+                self.last_arm_result = 'applied'
+        return self.last_arm_result == 'applied'
+
+    def _joint_step(self, selectors):
+        candidate = dict(self.joints)
+        for key, sel in zip(('m3', 'm4', 'm5'), selectors):
+            direction = 1 if sel == 1 else -1 if sel == 2 else 0
+            if direction:
+                lo, hi = LIMITS[key]
+                candidate[key] = max(lo, min(hi, candidate[key] + direction * JOINT_STEP_DEG))
+        return self._apply_arm_target(candidate)
+
+    def _direction_step(self, direction):
+        dx, dy = {1: (0, 1), 2: (0, -1), 3: (1, 0), 4: (-1, 0)}[direction]
+        current = (self.joints['m3'], self.joints['m4'])
+        x, y = vendor_forward(*current)[1]
+        sol = vendor_inverse(x + dx * HAND_STEP_M, y + dy * HAND_STEP_M, current)
+        if sol is None or vendor_check(*sol, self.joints['m5']) != 'SUCCESS':
+            return self._apply_arm_target(None)
+        return self._apply_arm_target(dict(self.joints, m3=sol[0], m4=sol[1]))
+
     def handle_rpc(self, method: str, params: Any) -> tuple[str, Any]:
         """Execute a Roborock vendor RPC against the simulated state and physics.
 
         Returns ('ok', result) or ('timeout', None) or ('vendor_error', code).
         """
         with self.lock:
+            if method != 'get_status':
+                self._advance_deploy()
             p = params[0] if isinstance(params, list) and len(params) == 1 else params
             if method == 'get_status':
                 return 'ok', [self.status_dict()]
@@ -654,17 +746,11 @@ class SimWorld:
                     return 'ok', ['ok']
                 return 'vendor_error', -10007
             if method == 'app_arm_out_compartment':
-                self.deployed = True
-                if self.grab_mode == 0:
-                    self.grab_mode = 1
-                self.robot_state = 39
-                self.joints = dict(POSES['WORKING_POS'])
+                self._deploy()
                 self._sync_kinematics()
                 return 'ok', ['ok']
             if method in ('app_arm_in_compartment', 'app_arm_recover'):
-                self.deployed = False
-                self.gripped_object = None
-                self.joints = dict(POSES['IN_ROBOT'])
+                self._stow()
                 if method == 'app_arm_in_compartment':
                     self.robot_state = 3
                 self._sync_kinematics()
@@ -679,46 +765,26 @@ class SimWorld:
             if method == 'app_grip':
                 if self.enforce_rc_arm_exclusion and self.rc_active:
                     return 'ok', ['ok']
-                self.joints['m6'] = 0.0
+                if self.gripped_object is not None:
+                    return 'ok', ['ok']
                 self._try_grasp_nearest()
                 if self.grab_mode == 2:
                     self.joints = dict(POSES['TRANSFER_POS'])
+                self.joints['m6'] = self.last_grasp.get(self.gripped_object, {}).get('opening_deg', 0.)
                 self._sync_kinematics()
                 return 'ok', ['ok']
             if method == 'app_arm_move':
                 if not isinstance(p, dict) or not isinstance(p.get('m'), list) or len(p['m']) not in (3, 5):
                     return 'vendor_error', -10007
-                if self.enforce_rc_arm_exclusion and self.rc_active:
-                    return 'ok', ['ok']
                 if self.inject_latency:
                     time.sleep(float(self._rng.uniform(0.016, 0.059)))
-                if self.step_loss_prob > 0.0 and float(self._rng.random()) < self.step_loss_prob:
-                    return 'ok', ['ok']
-                m = p['m'][:3]
-                cand = dict(self.joints)
-                for key, sel in zip(('m3', 'm4', 'm5'), m):
-                    direction = 1 if sel == 1 else -1 if sel == 2 else 0
-                    if direction:
-                        lo, hi = LIMITS[key]
-                        cand[key] = max(lo, min(hi, cand[key] + direction * JOINT_STEP_DEG))
-                new_x = vendor_forward(cand['m3'], cand['m4'])[1][0]
-                cur_x = vendor_forward(self.joints['m3'], self.joints['m4'])[1][0]
-                if not (new_x > 0.367 and new_x > cur_x):
-                    self.joints.update(cand)
+                self._joint_step(p['m'][:3])
                 self._sync_kinematics()
                 return 'ok', ['ok']
             if method == 'app_arm_direction_move':
                 if not isinstance(p, dict) or p.get('direction') not in (1, 2, 3, 4):
                     return 'vendor_error', -10007
-                delta = {1: (0, 1), 2: (0, -1), 3: (1, 0), 4: (-1, 0)}[p['direction']]
-                x, y = vendor_forward(self.joints['m3'], self.joints['m4'])[1]
-                sol = vendor_inverse(
-                    x + delta[0] * HAND_STEP_M,
-                    y + delta[1] * HAND_STEP_M,
-                    (self.joints['m3'], self.joints['m4']),
-                )
-                if sol is not None and vendor_check(sol[0], sol[1], self.joints['m5']) == 'SUCCESS':
-                    self.joints['m3'], self.joints['m4'] = float(sol[0]), float(sol[1])
+                self._direction_step(p['direction'])
                 self._sync_kinematics()
                 return 'ok', ['ok']
             if method == 'app_start_program':
@@ -730,31 +796,21 @@ class SimWorld:
                     cmd = c.get('cmd_id')
                     n = int(c.get('step', 1)) if isinstance(c.get('step'), int) and c.get('step', 1) > 0 else 1
                     if cmd == 'arm_in':
-                        self.deployed = False
-                        self.gripped_object = None
-                        self.joints = dict(POSES['IN_ROBOT'])
+                        self._stow()
                         self.robot_state = 3
                     elif cmd == 'arm_out':
-                        self.deployed = True
-                        if self.grab_mode == 0:
-                            self.grab_mode = 1
-                        self.robot_state = 39
-                        self.joints = dict(POSES['WORKING_POS'])
+                        self._deploy()
                     elif cmd == 'arm_joints' and isinstance(c.get('value'), list):
-                        for key, sel in zip(('m3', 'm4', 'm5'), c['value'][:3]):
-                            direction = 1 if sel == 1 else -1 if sel == 2 else 0
-                            if direction:
-                                lo, hi = LIMITS[key]
-                                self.joints[key] = max(lo, min(hi, self.joints[key] + direction * JOINT_STEP_DEG * n))
-                        if len(c['value']) >= 4 and c['value'][3] in (1, 2):
+                        for _ in range(n):
+                            if not self._joint_step(c['value'][:3]):
+                                break
+                        if (self.last_arm_result in ('applied', 'no_change')
+                                and len(c['value']) >= 4 and c['value'][3] in (1, 2)):
                             self.joints['m6'] = 90.0 if c['value'][3] == 1 else 0.0
                     elif cmd == 'arm_move' and c.get('direction') in (1, 2, 3, 4):
-                        delta = {1: (0, 1), 2: (0, -1), 3: (1, 0), 4: (-1, 0)}[int(c['direction'])]
                         for _ in range(n):
-                            x, y = vendor_forward(self.joints['m3'], self.joints['m4'])[1]
-                            sol = vendor_inverse(x + delta[0] * HAND_STEP_M, y + delta[1] * HAND_STEP_M, (self.joints['m3'], self.joints['m4']))
-                            if sol is not None and vendor_check(sol[0], sol[1], self.joints['m5']) == 'SUCCESS':
-                                self.joints['m3'], self.joints['m4'] = float(sol[0]), float(sol[1])
+                            if not self._direction_step(c['direction']):
+                                break
                 self._sync_kinematics()
                 return 'ok', ['ok']
             if method in ('app_rc_start', 'app_rc_stop', 'app_rc_end', 'app_stop_grasp', 'app_stop', 'stop_goto_target'):
@@ -813,13 +869,6 @@ class SimWorld:
         """World-frame jaw center, incorporating measured sim_z70 lateral mount offset."""
         T_wh = self._world_hand_pose()
         jaw = T_wh[:3, :3] @ hand.grasp_reference() + T_wh[:3, 3]
-        if self.jaw_lateral_offset_m:
-            yaw = float(self.pose[2])
-            jaw = jaw + np.array([
-                -math.sin(yaw) * self.jaw_lateral_offset_m,
-                math.cos(yaw) * self.jaw_lateral_offset_m,
-                0.0,
-            ])
         return jaw
 
     def _jaw_pinch_alignment_deg(self, obj: dict[str, Any], T_wh: np.ndarray) -> float:
@@ -840,8 +889,44 @@ class SimWorld:
         cos_a = min(1.0, abs(float(np.dot(jaw_xy, pinch_xy))))
         return math.degrees(math.acos(cos_a))
 
+    def _pinch_contact(self, name):
+        """Sweep the actual jaw meshes against one fixed collision solid.
+
+        A geometric prerequisite only. No cloth deformation or friction model.
+        Use a private state so queries cannot move the arm or the scene.
+        """
+        scratch = mujoco.MjData(self.model)
+        scratch.qpos[:] = self.data.qpos
+        target = self.model.geom(f'geom_obj_{name}').id
+        jaws = [self.model.geom(f'jaw_{side}_visual').id for side in ('left', 'right')]
+        indices = [self._joint_qpos_adr(f'jaw_{side}_joint') for side in ('left', 'right')]
+        obj_spec = next((o for o in self.objects_spec if o['name'] == name), {})
+        is_cloth = obj_spec.get('shape') == 'cloth'
+        opening = self._active_joints()[3]
+        best_gap = math.inf
+        for deg in np.linspace(opening, 0, math.ceil(opening) + 1):
+            scratch.qpos[indices] = math.radians(deg) * self.hand_cfg['opening_ratio']
+            mujoco.mj_fwdPosition(self.model, scratch)
+            gap = max(mujoco.mj_geomDistance(self.model, scratch, jaw, target, 1., None)
+                      for jaw in jaws)
+            best_gap = min(best_gap, gap)
+            if deg == opening and gap <= 0:
+                if is_cloth and gap > -0.022:
+                    self.last_grasp[name] = dict(contact=True, opening_deg=float(deg), gap_m=gap)
+                    return True
+                self.last_grasp[name] = dict(contact=False, reason='initial_overlap', gap_m=gap)
+                return False
+            if gap <= 0:
+                self.last_grasp[name] = dict(contact=True, opening_deg=float(deg), gap_m=gap)
+                return True
+        self.last_grasp[name] = dict(contact=False, gap_m=best_gap)
+        return False
+
     def _try_grasp_nearest(self) -> None:
-        if not self.deployed:
+        self.last_grasp = {}
+        if not self.deployed or self.gripped_object is not None:
+            return
+        if self.sim_profile != 'sim_oracle' and self.joints['m6'] <= 0:
             return
         T_wh = self._world_hand_pose()
         jaw_world = self._jaw_world()
@@ -858,6 +943,8 @@ class SimWorld:
                     sz = float((obj.get('size') or (0.03, 0.03, 0.01))[2])
                     if abs(float(jaw_world[2]) - float(pos[2])) > max(0.022, sz * 1.6):
                         continue
+                if self.sim_profile != 'sim_oracle' and not self._pinch_contact(obj['name']):
+                    continue
                 best_dist = dist
                 best_name = obj['name']
         if best_name is not None:
@@ -871,7 +958,7 @@ class SimWorld:
 
     def _object_half_z(self, target: str | dict[str, Any]) -> float:
         spec = target if isinstance(target, dict) else next((o for o in self.objects_spec if o['name'] == target), None)
-        return float(spec['size'][2]) if spec and spec.get('shape') == 'box' else OBJECT_SIZE_M / 2
+        return float(spec['size'][2]) if spec and spec.get('shape') in ('box', 'cloth') else OBJECT_SIZE_M / 2
 
     def _release_object(self) -> None:
         if self.gripped_object is None:
@@ -952,7 +1039,7 @@ class SimServer:
         token: str = '',
         ros_gateway_origin: str = '',
     ):
-        self.world = world or SimWorld()
+        self.world = world or SimWorld(realtime_deploy=True)
         self.host = host
         self.requested_port = port
         self.token = token
@@ -1229,6 +1316,8 @@ class SimServer:
                         200,
                         dict(
                             observationSession=sim.observation_session,
+                            # Same-host simulator and display use the same monotonic clock.
+                            simDeployStarted=sim.world._deploy_started,
                             device=dict(
                                 id='sim-z70-duid',
                                 name='Roborock Saros Z70 (MuJoCo Sim)',

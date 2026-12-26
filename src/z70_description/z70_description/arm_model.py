@@ -328,3 +328,34 @@ def marker_hand_pose(marker_pose):
     M = np.eye(4); M[:3, :3] = MARK_R; M[:3, 3] = MARK_C
     return np.asarray(marker_pose, float) @ np.linalg.inv(M)
 
+
+
+DEPLOY_SECONDS = 10.5
+# Deployment is a display/firmware transition, outside the app's working joint limits.
+# The shoulder, elbow and hand fold back along the same transverse CAD slot.
+# Keep the forearm near level during the initial lift (boat-cat-storm.mov).
+# phase, cover travel, transverse slide (m), roll, yaw, M3, M4, M5, M6 (degrees)
+DEPLOY_KEYFRAMES = (
+    (0.00, .060, -.0054, 87., -90.,   1., 7.65, 0.,  0.),
+    (0.16, .000, -.0054, 87., -90.,   1., 7.65, 0.,  0.),
+    (0.21, .000, -.0060, 75., -90.,  22., 10., 0.,  0.),
+    (0.30, .000, -.0040, 45., -90.,  76., 30., 0.,  0.),
+    (0.44, .000,  .0000,  0., -90., 130., 40., 0.,  0.),
+    (0.66, .000,  .0000,  0., -90., 150., 45., 0., 90.),
+    (0.92, .000,  .0000,  0.,   0., 150., 45., 0., 90.),
+    (1.00, .000,  .0000,  0.,   0., 150., 45., 0., 90.),
+)
+
+
+def deploy_pose(phase):
+    """Lid, lateral slide (m), roll, yaw and four app angles (degrees)."""
+    t = max(0., min(1., phase))
+    for left, right in zip(DEPLOY_KEYFRAMES, DEPLOY_KEYFRAMES[1:]):
+        if t <= right[0]:
+            u = (t - left[0]) / (right[0] - left[0])
+            return tuple(x + u * (y - x) for x, y in zip(left[1:], right[1:]))
+    raise ValueError(phase)
+
+def turret_clearance(yaw_deg):
+    """Visual guide travel (m) to clear the narrow rim halfway through the turn."""
+    return -0.0025 * math.sin(2. * math.radians(yaw_deg)) ** 2

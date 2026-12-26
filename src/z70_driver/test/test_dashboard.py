@@ -397,8 +397,8 @@ def test_estimate_maps_vendor_angles_to_joint_rotations(state, joints):
 def test_untrusted_or_stowed_estimate_folds_visual_arm(state):
     folded = estimate_to_app({"state": state, "joints": {"m3": 0, "m4": 0, "m5": 0, "m6": 0}})
     assert folded == STOW_VISUAL
-    assert app_to_urdf(**folded)["m3_joint"] == pytest.approx(-math.pi)
-    assert app_to_urdf(**folded)["m4_joint"] == pytest.approx(math.radians(10))
+    assert app_to_urdf(**folded)["m3_joint"] == pytest.approx(math.radians(-269))
+    assert app_to_urdf(**folded)["m4_joint"] == pytest.approx(math.radians(172.35))
 
 
 def test_unknown_estimate_with_deployed_joints_preserves_visual_arm_pose():
