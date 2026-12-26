@@ -62,3 +62,24 @@ def test_record_then_replay_and_evaluate_horizon_in_sim_z70(tmp_path):
         assert world.pose[0] > x0
     finally:
         world.close()
+
+
+def test_smolvla_rounding_and_seed(monkeypatch):
+    import io
+    import json
+    from types import SimpleNamespace
+    from z70_sim import policy
+
+    reply = json.dumps(dict(inference_ms=10, actions=[
+        [0, 0, .99, -.5, .49, 0], [0, 0, .49, -.49, 1.7, 0],
+        [0, 0, 1, 1, 1, -.8],
+    ]))
+    proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO('{}\n' + reply + '\n'))
+    monkeypatch.setattr(policy.subprocess, 'Popen', lambda *args, **kwargs: proc)
+    adapter = policy.SmolVlaSubprocessAdapter('cloth', round_arm=True, inference_seed=22)
+    steps = adapter.act(_dummy_obs()).steps
+    assert steps[0].arm_steps[2:] == [1, -1, 0]
+    assert steps[1].arm_steps[2:] == [0, 0, 1]
+    assert steps[2].gripper == -1 and not steps[2].has_arm
+    assert json.loads(proc.stdin.getvalue())['seed'] == 22
+    assert adapter.inference_seed == 23
