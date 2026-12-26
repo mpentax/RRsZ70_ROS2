@@ -123,8 +123,8 @@ def collect_sim_episodes(
         palette = cloth_colors if cat.startswith('cloth') else primary_colors
         color = palette[(ep_idx // len(categories)) % len(palette)]
 
-        tx = float(rng.uniform(0.35, 0.60))
-        ty = float(rng.uniform(-0.10, 0.10))
+        tx = float(rng.uniform(0.37, 0.43))
+        ty = float(rng.uniform(-0.035, 0.035))
         obj_yaw = float(rng.uniform(0.0, math.pi)) if prof.get('require_m5_align', False) else 0.0
         size_val = prof.get('size')
         if size_val is None and 'size_range' in prof:
