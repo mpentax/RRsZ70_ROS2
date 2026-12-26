@@ -102,7 +102,7 @@ def collect_sim_episodes(
     categories: tuple[str, ...] = ('cloth_light', 'cloth_heavy', 'dodecahedron'),
     camera_mode: str = 'gripper',
     seed: int = 42,
-    max_steps: int = 46,
+    max_steps: int = 56,
 ) -> dict[str, Any]:
     """Generate randomized scripted-expert pickup & tow episodes in MuJoCo.
 
@@ -123,7 +123,7 @@ def collect_sim_episodes(
         palette = cloth_colors if cat.startswith('cloth') else primary_colors
         color = palette[(ep_idx // len(categories)) % len(palette)]
 
-        tx = float(rng.uniform(0.34, 0.54))
+        tx = float(rng.uniform(0.35, 0.60))
         ty = float(rng.uniform(-0.10, 0.10))
         obj_yaw = float(rng.uniform(0.0, math.pi)) if prof.get('require_m5_align', False) else 0.0
         size_val = prof.get('size')
@@ -164,8 +164,9 @@ def collect_sim_episodes(
             front_jpeg, _, _, _ = world.render_jpeg()
             front_age_s = 0.0
 
-            # Manual mode keeps the arm down during a tow.
-            world.handle_rpc('app_pick_up_enter_exit', {'flag': 1 if prof['tow'] else 2})
+            # Keep L1 grasp policy focused purely on approach -> align -> descend -> pinch
+            # (post-grasp towing runs deterministically after grasp confirmation so vx<0 never leaks pre-grasp).
+            world.handle_rpc('app_pick_up_enter_exit', {'flag': 2})
             world.handle_rpc('app_arm_out_compartment', [])
             if camera_mode == 'gripper':
                 world.handle_rpc('app_change_camera', {'flag': 1})
@@ -174,7 +175,7 @@ def collect_sim_episodes(
             blocked = False
             tow_origin = None
             towed = False
-            tow_steps_left = 4 if prof['tow'] else 0
+            tow_steps_left = 0
             seq = 1
 
             for step_i in range(max_steps):
@@ -223,8 +224,8 @@ def collect_sim_episodes(
                 jaw_y_ref = -0.012 + float(getattr(world, 'jaw_lateral_offset_m', 0.0))
                 bearing = math.atan2(rel_y - jaw_y_ref, max(0.05, rel_x))
 
-                if abs(bearing) > 0.07:
-                    omega = max(-0.6, min(0.6, bearing * 2.5))
+                if abs(bearing) > 0.045:
+                    omega = max(-0.55, min(0.55, bearing * 2.5))
                     world.handle_rpc('app_rc_move', [{'velocity': 0.0, 'omega': omega, 'duration': 120, 'seqnum': seq}])
                     seq += 1
                     recorder.record_step(
@@ -237,8 +238,16 @@ def collect_sim_episodes(
                     total_steps += 1
                     continue
 
-                if rel_x > 0.445 or rel_x < 0.395:
-                    vx = 0.10 if rel_x > 0.445 else -0.10
+                # Match target rel_x tightly to the discrete floor-contact jaw reach (m3=250, m4=95..105 -> ~0.395..0.425m)
+                sz_m = float((obj.get('size') or (0.03, 0.03, OBJECT_SIZE_M / 2))[2])
+                if prof.get('require_m5_align', False) and sz_m <= 0.014:
+                    x_min, x_max = 0.390, 0.420
+                elif prof.get('require_m5_align', False):
+                    x_min, x_max = 0.398, 0.424
+                else:
+                    x_min, x_max = 0.415, 0.432
+                if rel_x > x_max or rel_x < x_min:
+                    vx = 0.14 if rel_x > x_max else -0.10
                     world.handle_rpc('app_rc_move', [{'velocity': vx, 'omega': 0.0, 'duration': 150, 'seqnum': seq}])
                     seq += 1
                     recorder.record_step(
@@ -301,10 +310,10 @@ def collect_sim_episodes(
                 )
                 total_steps += 1
 
-            ok = towed if prof['tow'] else lifted
+            ok = lifted
             note = 'blocked:' + world.last_arm_result if blocked else 'missed'
             if ok:
-                note = 'towed' if prof['tow'] else 'lifted'
+                note = 'lifted'
             elif grasped:
                 note = 'insufficient_motion'
             recorder.finish_episode(success=ok, note=note)
