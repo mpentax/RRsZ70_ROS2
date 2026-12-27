@@ -38,8 +38,12 @@ def test_gate_rechecks_each_discrete_move_and_never_closes_blind():
     step = request(-1)
     ctl.adjust(step, dict(m3=240, m4=95, m5=120), (0., 0., 0.))
     assert step.gripper == 0 and step.has_arm and ctl.pending
+    target, ref, axis = ctl.goal
+    assert ctl.route
+    ctl.route.clear()
+    ctl.observe([math.cos(2*axis), math.sin(2*axis), *ref])
     step = request()
-    ctl.adjust(step, dict(m3=250, m4=95, m5=70), (0., 0., 0.))
+    ctl.adjust(step, dict(zip(('m3','m4','m5'),target)), (0., 0., 0.))
     assert step.gripper == -1 and not step.has_arm and not ctl.pending
     ctl.observe([0, 0, .4, .024, .012])
     step = request(-1)
