@@ -49,6 +49,10 @@ def fit(part, source):
             z -= 1.7 * np.clip((z - (.091 * x - 9.3)) / 2.8, 0., 1.)
             x += np.interp(x, [17., 30., 145., 160.], [1.2, 0., 0., -1.8])
         elif part == 'hand':
+            # The wrist turns around X. Keep the lower rear shell beyond
+            # the 111.210 mm forearm end for every M5 angle (pivot 115.7).
+            if size == 952:
+                x += 1.50 * np.clip((3. - x) / 8.79, 0., 1.)
             # Relieve the two slot lips, tapering to zero toward the lens.
             w = np.clip((x - 41.) / 6., 0., 1.) * np.clip((abs(y) - 2.) / 3., 0., 1.)
             if size == 548:

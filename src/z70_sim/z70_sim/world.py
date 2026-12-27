@@ -39,6 +39,7 @@ from z70_description.arm_model import (
     vendor_inverse,
 )
 from z70_driver.driver import app_to_urdf
+from z70_sim.pickup_geometry import PickupGeometry, jaw_sections, soft_shape, dodeca_assets
 from z70_manipulation import perception, planner
 from z70_manipulation.executor import OBJECT_SIZE_M
 
@@ -237,6 +238,14 @@ class SimWorld:
         )
 
         self.xml = self._build_mjcf()
+        if any(soft_shape(o) and o.get('shape') != 'cloth' for o in self.objects_spec):
+            self.xml = self.xml.replace('</asset>', dodeca_assets(OBJECT_SIZE_M) + '</asset>')
+        if sim_profile != 'sim_oracle' and any(soft_shape(o) for o in self.objects_spec):
+            for side in ('left', 'right'):
+                assets, probes = jaw_sections(self.mesh_dir/f'cad_jaw_{side}_clearance.stl', side)
+                self.xml = self.xml.replace('</asset>', assets + '</asset>')
+                marker = f'<geom name="jaw_{side}_visual"'
+                self.xml = self.xml.replace(marker, probes + marker)
         self.model = mujoco.MjModel.from_xml_string(self.xml)
         self.data = mujoco.MjData(self.model)
         self.scn_option = mujoco.MjvOption()
@@ -249,6 +258,9 @@ class SimWorld:
         self.dock = (0.832, 0.041) if self.map_preset == 'apartment' else (-1.2, 0.0)
         self.map_sequence = 1
         self.map_saved_at = int(time.time() * 1000)
+        self.pickup = None
+        if sim_profile != 'sim_oracle' and any(soft_shape(o) for o in self.objects_spec):
+            self.pickup = PickupGeometry(self)
         self.reset()
 
     def _build_mjcf(self) -> str:
@@ -314,6 +326,9 @@ class SimWorld:
                     f'      <geom name="geom_obj_{obj["name"]}_drape" type="capsule" fromto="{drape_side*sx*0.65:.4f} {-sy*0.30:.4f} {sz*0.18:.4f} {drape_side*sx*1.18:.4f} {sy*0.42:.4f} {sz*0.12:.4f}" size="{sz*0.78:.4f}" rgba="{shade(0.92)}" contype="0" conaffinity="0"/>\n'
                     f'      <geom name="geom_obj_{obj["name"]}_ridge" type="capsule" fromto="0 {-sy*0.60:.4f} {sz*0.92:.4f} 0 {sy*0.60:.4f} {sz*0.92:.4f}" size="{sz*0.44:.4f}" rgba="{shade(1.07)}" contype="0" conaffinity="0"/>'
                 )
+            elif soft_shape(obj):
+                geoms_xml = (f'<geom name="geom_obj_{obj["name"]}" type="mesh" mesh="foam_0" '
+                             f'rgba="{rgba}" friction="1.2 0.02 0.005" condim="4"/>')
             elif gtype == 'box':
                 sx, sy, sz = obj.get('size', (0.03, 0.03, 0.008))
                 geoms_xml = f'<geom name="geom_obj_{obj["name"]}" type="box" size="{sx} {sy} {sz}" rgba="{rgba}" friction="1.2 0.02 0.005" condim="4"/>'
@@ -457,6 +472,8 @@ class SimWorld:
     def reset(self) -> None:
         with self.lock:
             mujoco.mj_resetData(self.model, self.data)
+            if self.pickup:
+                self.pickup.reset()
             self.robot_state = 3
             self.error_code = 0
             self.battery = 100
@@ -552,18 +569,35 @@ class SimWorld:
             return
         self.grab_mode = self.grab_mode or 1
         self.robot_state = 39
-        if self.realtime_deploy:
+        if self.realtime_deploy and not self.pickup:
             self._deploy_started = time.monotonic()
             self._apply_phase(0.)
         else:
-            # Offline rollouts start recording actions after deployment.
-            self._apply_phase(1.)
+            if self.pickup:
+                for t in np.linspace(0., 1., 241):
+                    self._apply_phase(float(t))
+                    self._sync_kinematics()
+                    self.pickup.data.qpos[:] = self.data.qpos
+                    mujoco.mj_fwdPosition(self.model, self.pickup.data)
+                    reason, margin = self.pickup.clearance()
+                    if reason:
+                        self._apply_phase(max(0., float(t) - 1/240))
+                        self.last_arm_result = self.pickup.reject('deployment_' + reason)
+                        return
+                    self.pickup.record('deploy', margin)
+            if self.realtime_deploy:
+                self._apply_phase(0.)
+                self._deploy_started = time.monotonic()
+            else:
+                self._apply_phase(1.)
 
     def _stow(self):
         self._deploy_started = None
         self.deploy_phase = 0.
         self.deployed = False
         self.gripped_object = None
+        if self.pickup:
+            self.pickup.reset()
         self.joints = dict(POSES['IN_ROBOT'])
 
     def _advance_deploy(self):
@@ -594,6 +628,10 @@ class SimWorld:
 
         if self.gripped_object is not None:
             T_wh = self._world_hand_pose()
+            if self.pickup and self.pickup.relative is not None:
+                self.pickup.carried_pose(self.gripped_object, self.data.qpos, T_wh)
+                mujoco.mj_forward(self.model, self.data)
+                return
             world_pt = T_wh[:3, :3] @ self.gripped_local_offset + T_wh[:3, 3]
             world_pt[2] = max(self._object_half_z(self.gripped_object), float(world_pt[2]))
             obj_yaw = float(self.pose[2]) + float(getattr(self, 'gripped_rel_yaw', 0.0))
@@ -624,7 +662,7 @@ class SimWorld:
         with self.lock:
             return 44453 if self.camera == 'gripper' else 11685
 
-    def _render_on_thread(self, camera: str | None = None) -> tuple[bytes, str, int, int]:
+    def _render_on_thread(self, camera: str | None = None, *, pinch=False) -> tuple[bytes, str, int, int]:
         with self.lock:
             if self.sim_profile in ('sim_z70', 'sim_stress'):
                 if time.monotonic() - self._camera_switched_at < self.switch_blackout_s:
@@ -645,13 +683,24 @@ class SimWorld:
                     self._renderer_gripper = mujoco.Renderer(self.model, height=896, width=1600)
                 renderer, maps, w, h = self._renderer_gripper, self.gripper_maps, 1600, 896
             assert renderer is not None
-            renderer.update_scene(self.data, camera=active, scene_option=self.scn_option)
+            frame = self.data
+            if pinch:
+                # Replay the verified last closure sample, leaving the live lift intact.
+                if not self.pickup or not self.gripped_object or not self.pickup.path:
+                    raise RuntimeError('No confirmed pinch')
+                frame = mujoco.MjData(self.model)
+                frame.qpos[:] = self.pickup.path[-1]
+                mujoco.mj_fwdPosition(self.model, frame)
+            renderer.update_scene(frame, camera=active, scene_option=self.scn_option)
             bgr = cv2.cvtColor(renderer.render(), cv2.COLOR_RGB2BGR)
             distorted = cv2.remap(bgr, maps[0], maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
             ok, buf = cv2.imencode('.jpg', distorted, [cv2.IMWRITE_JPEG_QUALITY, 94])
             if not ok:
                 raise RuntimeError('Failed to encode simulated JPEG frame')
             return buf.tobytes(), active, w, h
+
+    def pinch_jpeg(self) -> bytes:
+        return self._render_pool.submit(self._render_on_thread, pinch=True).result()[0]
 
     def render_jpeg(self, camera: str | None = None) -> tuple[bytes, str, int, int]:
         return self._render_pool.submit(self._render_on_thread, camera).result()
@@ -691,6 +740,8 @@ class SimWorld:
                 self.last_arm_result = 'reach_limit'
             elif self.sim_profile != 'sim_oracle' and fault != 'SUCCESS':
                 self.last_arm_result = fault
+            elif self.pickup and (blocked := self.pickup.sweep(self, target=candidate)):
+                self.last_arm_result = blocked
             elif self.step_loss_prob and self._rng.random() < self.step_loss_prob:
                 self.last_arm_result = 'step_loss'
             else:
@@ -768,6 +819,10 @@ class SimWorld:
                 if self.gripped_object is not None:
                     return 'ok', ['ok']
                 self._try_grasp_nearest()
+                if self.pickup and (self.pickup.relative is not None or self.gripped_object is None):
+                    # A rejected pinch never teleports the empty arm to transfer.
+                    self._sync_kinematics()
+                    return 'ok', ['ok']
                 if self.grab_mode == 2:
                     self.joints = dict(POSES['TRANSFER_POS'])
                 self.joints['m6'] = self.last_grasp.get(self.gripped_object, {}).get('opening_deg', 0.)
@@ -806,7 +861,12 @@ class SimWorld:
                                 break
                         if (self.last_arm_result in ('applied', 'no_change')
                                 and len(c['value']) >= 4 and c['value'][3] in (1, 2)):
-                            self.joints['m6'] = 90.0 if c['value'][3] == 1 else 0.0
+                            opening = 90.0 if c['value'][3] == 1 else 0.0
+                            if self.pickup:
+                                self._sync_kinematics()
+                                self._apply_arm_target(dict(self.joints, m6=opening))
+                            else:
+                                self.joints['m6'] = opening
                     elif cmd == 'arm_move' and c.get('direction') in (1, 2, 3, 4):
                         for _ in range(n):
                             if not self._direction_step(c['direction']):
@@ -833,6 +893,11 @@ class SimWorld:
                 dtheta = omega * yaw_gain * dur_s
                 dist = vel * fwd_gain * dur_s
                 mid_yaw = self.pose[2] + dtheta * 0.5
+                if self.pickup and self.deployed:
+                    goal = [self.pose[0] + dist*math.cos(mid_yaw),
+                            self.pose[1] + dist*math.sin(mid_yaw), self.pose[2]+dtheta]
+                    if self.pickup.sweep(self, base=goal):
+                        return 'vendor_error', -10007
                 self.pose[0] += dist * math.cos(mid_yaw)
                 self.pose[1] += dist * math.sin(mid_yaw)
                 self.pose[2] = math.atan2(math.sin(self.pose[2] + dtheta), math.cos(self.pose[2] + dtheta))
@@ -895,6 +960,8 @@ class SimWorld:
         A geometric prerequisite only. No cloth deformation or friction model.
         Use a private state so queries cannot move the arm or the scene.
         """
+        if self.pickup and any(o['name'] == name and soft_shape(o) for o in self.objects_spec):
+            return self.pickup.pinch(self, name)
         scratch = mujoco.MjData(self.model)
         scratch.qpos[:] = self.data.qpos
         target = self.model.geom(f'geom_obj_{name}').id
@@ -939,15 +1006,20 @@ class SimWorld:
                 if obj.get('require_m5_align', False):
                     err_deg = self._jaw_pinch_alignment_deg(obj, T_wh)
                     if err_deg > float(obj.get('m5_align_tol_deg', 28.0)):
+                        self.last_grasp[obj['name']] = dict(contact=False, reason='angle')
                         continue
                     sz = float((obj.get('size') or (0.03, 0.03, 0.01))[2])
-                    if abs(float(jaw_world[2]) - float(pos[2])) > max(0.022, sz * 1.6):
+                    if obj.get('shape') != 'cloth' and abs(float(jaw_world[2]) - float(pos[2])) > max(0.022, sz * 1.6):
                         continue
                 if self.sim_profile != 'sim_oracle' and not self._pinch_contact(obj['name']):
                     continue
                 best_dist = dist
                 best_name = obj['name']
         if best_name is not None:
+            if self.pickup and any(o['name'] == best_name and soft_shape(o) for o in self.objects_spec):
+                if len(self.objects_spec) == 1 or self.pickup.pinch(self, best_name):
+                    self.pickup.transfer(self, best_name)
+                return
             self.gripped_object = best_name
             pos = self._get_object_pos(best_name)
             self.gripped_local_offset = T_wh[:3, :3].T @ (pos - T_wh[:3, 3])
@@ -966,6 +1038,8 @@ class SimWorld:
         name = self.gripped_object
         pos = self._get_object_pos(name)
         self.gripped_object = None
+        if self.pickup:
+            self.pickup.reset()
         half_z = self._object_half_z(name)
         # Settle onto floor or onto a supporting object directly below
         support_z = 0.0

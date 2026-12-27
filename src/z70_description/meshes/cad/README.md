@@ -22,7 +22,7 @@ MuJoCo and URDF share one shoulder mount. Its 3,295 facets exclude four detached
 
 ## Joint clearances
 
-Run `python src/z70_description/meshes/fit_deployment.py` to rebuild the four `_clearance.stl` files used in MuJoCo and URDF. They retain the source facets and calibrated joint axes. The upper arm cover is relieved at its ends and folded face. The two hand shell lips are recessed around the rotating jaw roots. Each pad skin is seated 0.018 mm farther into its jaw to avoid visual overlap when closed. These are fitted simulation dimensions, not measured tolerances or hardware manufacturing instructions.
+Run `python src/z70_description/meshes/fit_deployment.py` to rebuild the four `_clearance.stl` files used in MuJoCo and URDF. They retain the source facets and calibrated joint axes. The upper arm cover is relieved at its ends and folded face. The rear hand shell tapers forward by up to 1.50 mm at the wrist to clear the forearm throughout roll. The two hand shell lips are recessed around the rotating jaw roots. Each pad skin is seated 0.018 mm farther into its jaw to avoid visual overlap when closed. These are fitted simulation dimensions, not measured tolerances or hardware manufacturing instructions.
 
 ## Exported STL SHA-256 Digests
 
@@ -33,7 +33,7 @@ e5ffce9fb51ccee3d8140cab6116a69ece36f93d53a1ddbf034faa198439eaa5  cad_body.stl
 b0fbf8b3a68f804a37cb7ef14357fcf68d5b8246899bd6d40652ce647eeb110c  cad_bumper_front.stl
 a6d5b7b5b5550b39aa4ce4836144b0805e1d4fcd58ba2cc6634dc9c3d7b79b36  cad_bumper_rear.stl
 d7c42a93fa26a4a6451257785d2b7a4f0b1f7ba9e8e5f55b2aeedf8e0dbb5332  cad_hand.stl
-ed4d1db9d0698a837cc3e5c722fb32fee0c209cc8ebf7dce4a4015844a603cf0  cad_hand_clearance.stl
+426ed2abed040ba5333ee6af74d589dd1187c19e7973f8b3a81219a44015c28e  cad_hand_clearance.stl
 df5ea816515215dbd1b16e336de3048a733a1807f07a32bafd52fc5d1bf643c3  cad_jaw_left.stl
 b660965c876b64649d5f347e2523adb34fde8e40c508139f0a86a2015437c183  cad_jaw_left_clearance.stl
 ef05b689606d36ade761af6cfb37e1d59a4f7c443c010aa518877d25328a1dfb  cad_jaw_right.stl

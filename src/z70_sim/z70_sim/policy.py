@@ -123,6 +123,7 @@ class SmolVlaSubprocessAdapter(PolicyAdapter):
         steps_per_chunk: int = 5,
         action_scale_rad: float = math.radians(5.0),
         round_arm: bool = False,
+        ridge_actions: bool = False,
         inference_seed: int | None = None,
     ):
         self.policy_id = f'smolvla:{Path(model).name}'[:64]
@@ -131,7 +132,8 @@ class SmolVlaSubprocessAdapter(PolicyAdapter):
         self.task = task
         self.steps_per_chunk = steps_per_chunk
         self.action_scale_rad = float(action_scale_rad)
-        self.round_arm = round_arm
+        self.round_arm = round_arm or ridge_actions
+        self.ridge_actions = ridge_actions
         self.inference_seed = inference_seed
         self.last_inference_ms: float | None = None
         self.inference_ms_history: list[float] = []
@@ -204,6 +206,12 @@ class SmolVlaSubprocessAdapter(PolicyAdapter):
             dq = [0.0, 0.0, float(vec[2]) * self.action_scale_rad, float(vec[3]) * self.action_scale_rad, float(vec[4]) * self.action_scale_rad]
             grip = float(vec[5])
             has_arm_intent = any(abs(q) >= math.radians(2.5) for q in dq)
+            if self.ridge_actions and not all(math.isfinite(v) for v in (v_x, omega_z, *dq, grip)):
+                raise ValueError('Nonfinite recovery action')
+            if self.ridge_actions:
+                # Recovery data contains slow, simultaneous drive/turn pulses.
+                # Round joints before choosing the exclusive firmware mode.
+                has_arm_intent = any(abs(q) >= self.action_scale_rad / 2 for q in dq)
             if abs(grip) >= 0.5:
                 out.append({'dq_rad': [0.0] * 5, 'gripper': grip})
             elif has_arm_intent:
@@ -213,6 +221,10 @@ class SmolVlaSubprocessAdapter(PolicyAdapter):
                     dq = [math.copysign(unit, q) if abs(q) >= self.action_scale_rad / 2 else 0.0
                           for q in dq]
                 out.append({'dq_rad': dq, 'gripper': 0.0})
+            elif self.ridge_actions:
+                out.append(dict(dq_rad=[0.] * 5, gripper=0., duration_ms=250,
+                                v_x=max(-.12, min(.12, v_x)),
+                                omega_z=max(-.8, min(.8, omega_z))))
             elif abs(v_x) > 0.06 or abs(omega_z) > 0.15:
                 out.append({
                     'dq_rad': [0.0] * 5,
@@ -321,6 +333,9 @@ def evaluate_horizon(
     executed = 0
 
     transferred = False
+    if cloth_control and getattr(world, 'pickup', None) and not world.deployed:
+        cloth_control.phase = 'blocked'
+        max_steps = 0
     for _ in range(max_steps):
         now = time.time()
         try:
@@ -362,6 +377,9 @@ def evaluate_horizon(
             if not ran:
                 break
             executed += 1
+            if cloth_control and cloth_control.phase == 'blocked':
+                mux.revoke()
+                transferred = True
             if cloth_control and cloth_control.after_step(
                     chunk.steps[sub_i], world.joints, world.gripped_object is not None):
                 mux.revoke()

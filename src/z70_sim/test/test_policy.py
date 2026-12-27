@@ -83,3 +83,23 @@ def test_smolvla_rounding_and_seed(monkeypatch):
     assert steps[2].gripper == -1 and not steps[2].has_arm
     assert json.loads(proc.stdin.getvalue())['seed'] == 22
     assert adapter.inference_seed == 23
+
+
+def test_ridge_drive_keeps_small_components_and_duration(monkeypatch):
+    import io
+    import json
+    from types import SimpleNamespace
+    from z70_sim import policy
+
+    reply = json.dumps(dict(inference_ms=10, actions=[
+        [-.012, .08, .49, -.3, 0, 0], [.18, -1.2, 0, 0, 0, 0],
+        [.1, .2, -.6, .6, 0, 0], [.1, 0, 1, 0, 0, -.9],
+    ]))
+    proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO('{}\n' + reply + '\n'))
+    monkeypatch.setattr(policy.subprocess, 'Popen', lambda *args, **kwargs: proc)
+    adapter = policy.SmolVlaSubprocessAdapter('cloth', ridge_actions=True)
+    drive, limited, arm, close = adapter.act(_dummy_obs()).steps
+    assert (drive.v_x, drive.omega_z, drive.duration_ms) == (-.012, .08, 250)
+    assert (limited.v_x, limited.omega_z) == (.12, -.8)
+    assert arm.arm_steps[2:] == [-1, 1, 0] and not arm.has_base
+    assert close.gripper == -1 and not close.has_base and not close.has_arm

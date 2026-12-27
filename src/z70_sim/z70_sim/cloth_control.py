@@ -4,6 +4,7 @@ from functools import lru_cache
 
 import numpy as np
 from z70_description import arm_model as hand
+from .cloth_plan import advance, approach, axial_error, route
 
 
 @lru_cache(maxsize=8192)
@@ -14,10 +15,6 @@ def geometry(m3, m4, m5):
     return xyz, math.atan2(transform[1, 1], transform[0, 1])
 
 
-def axial_error(a, b):
-    return abs((a - b + math.pi / 2) % math.pi - math.pi / 2)
-
-
 def direction(delta):
     return int(delta > 5) - int(delta < -5)
 
@@ -25,7 +22,7 @@ def direction(delta):
 class ClothControl:
     """Use a held front view, robot odometry and current joint telemetry only for approach."""
 
-    def __init__(self, *, hold=False, wrist=False, gate=False, on_transfer=None):
+    def __init__(self, *, hold=False, wrist=False, gate=False, front_entry=False, on_transfer=None):
         self.hold, self.wrist, self.gate = hold, wrist, gate
         self.on_transfer = on_transfer
         self.estimate = None
@@ -33,6 +30,11 @@ class ClothControl:
         self.phase = 'approach'
         self.pending = False
         self.start_height = None
+        self.goal = None
+        self.stalls = 0
+        self.previous = None
+        self.route = []
+        self.standoff = .13 if front_entry and wrist else 0.
         self.odometry = (0., 0., 0.)
 
     def base_pulse(self, command):
@@ -78,33 +80,66 @@ class ClothControl:
         tx = c*(x-bx) + s*(y-by)
         ty = -s*(x-bx) + c*(y-by)
         angle -= yaw
-        # Pick the nearest calibrated floor reach, then solve the projected pinch axis.
-        goal4 = min((95, 105), key=lambda j: abs(geometry(250, j, m5)[0][0] - tx))
-        goal5 = min(range(0, 151, 10), key=lambda j: axial_error(geometry(250, goal4, j)[1], angle))
-        turn = direction(goal5 - m5) if self.wrist else 0
         if self.gate and (step.gripper < 0 or self.pending):
-            dx, dy = tx - jaw[0], ty - jaw[1]
-            aligned = axial_error(axis, angle) <= math.radians(22)
-            positioned = abs(jaw[2]-z) <= .019 and math.hypot(dx, dy) <= .052
-            if aligned and positioned and self.confidence >= .15:
-                self.arm(step, 0, 0, 0)
+            current = (m3,m4,m5)
+            if not self.pending:
+                self.pending = True
+                self.goal = approach(angle,tx,ty,z)
+                if self.goal and self.wrist:
+                    self.route = route(angle,tx,ty,self.goal,self.standoff)
+            if self.goal is None or self.confidence < .15:
+                self.phase = 'blocked'
+                self.blocked += 1
+                self.arm(step,0,0,0)
+                return
+            target, ref, _ = self.goal
+            if not self.wrist:
+                target = (target[0],target[1],m5)
+            distance = math.hypot(tx-ref[0],ty-ref[1])
+            if self.standoff and not self.route and current == target and tx-ref[0] > .006:
+                self.arm(step,0,0,0)
+                step.has_base = True
+                step.duration_ms = 250
+                step.v_x = min(.08,(tx-ref[0])/(.25*.65))
+                if self.previous == (current,odometry):
+                    self.phase = 'blocked'
+                    step.has_base = False
+                    step.v_x = 0.
+                self.previous = (current,odometry)
+                return
+            if (not self.route and current == target and distance <= .006
+                    and axial_error(angle,axis) <= math.radians(22)):
+                self.arm(step,0,0,0)
                 step.gripper = -1
                 self.pending = False
                 return
             self.blocked += 1
-            # Finish a requested pickup in single vendor steps. Recheck before each step.
-            self.arm(step, direction(250-m3), direction(goal4-m4), turn)
-            if abs(ty-.024) > .025 or not .38 <= tx <= .435:
-                self.arm(step, 0, 0, 0)
-                step.has_base = True
-                step.duration_ms = 140
-                if abs(ty-.024) > .025:
-                    step.omega_z = max(-.5, min(.5, 5*(ty-.024)))
-                else:
-                    step.v_x = .14 if tx > .435 else -.10
-            self.pending = step.has_arm or step.has_base
+            key = (current,odometry)
+            self.stalls = self.stalls+1 if self.previous == key else 0
+            self.previous = key
+            if self.stalls >= 2:
+                self.phase = 'blocked'
+                self.arm(step,0,0,0)
+                return
+            if self.route:
+                if m3 <= 210:
+                    self.arm(step,0,0,0)
+                    step.has_base = True
+                    step.duration_ms = 250
+                    step.v_x,step.omega_z = self.route.pop(0)
+                    return
+                target = 210,85,m5
+            move = advance(current,target)
+            self.wrist_changes += int(move[2] != step.arm_steps[4])
+            self.arm(step,*move)
+            return
+        if self.gate and m3 >= 230 and step.has_arm and step.arm_steps[2] > 0:
+            # Hold above the contact region until a real model close request.
+            self.arm(step,0,0,0)
             return
         if self.wrist and not step.gripper and not step.has_base:
+            goal5 = min(range(0,151,10),key=lambda j: axial_error(geometry(240,75,j)[1],angle))
+            turn = direction(goal5-m5)
             self.wrist_changes += int(step.arm_steps[4] != turn)
             step.arm_steps[4] = turn
             step.has_arm = any(step.arm_steps)
