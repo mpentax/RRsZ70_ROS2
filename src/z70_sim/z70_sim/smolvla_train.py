@@ -20,10 +20,24 @@ from lerobot.policies.factory import make_pre_post_processors
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 
 
-def _load_rgb_tensor(path: Path | None, size: int = 256, augment: bool = False) -> torch.Tensor:
+# Jaw-workspace 2x zoom crop (x0, y0, x1, y1 fractions) fed into observation.images.camera3.
+FRONT_CROP_FRAC = (0.25, 0.35, 0.75, 0.90)
+
+
+def _load_rgb_tensor(
+    path: Path | None,
+    size: int = 256,
+    augment: bool = False,
+    crop_frac: tuple[float, float, float, float] | None = None,
+) -> torch.Tensor:
     if path is None or not path.is_file():
         return torch.zeros(3, size, size, dtype=torch.float32)
-    img = Image.open(path).convert('RGB').resize((size, size), Image.Resampling.BILINEAR)
+    img = Image.open(path).convert('RGB')
+    if crop_frac is not None:
+        w, h = img.size
+        x0, y0, x1, y1 = crop_frac
+        img = img.crop((int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h)))
+    img = img.resize((size, size), Image.Resampling.BILINEAR)
     if augment:
         img = ImageEnhance.Brightness(img).enhance(float(np.random.uniform(0.75, 1.25)))
         img = ImageEnhance.Contrast(img).enhance(float(np.random.uniform(0.80, 1.20)))
@@ -37,6 +51,8 @@ def _load_rgb_tensor(path: Path | None, size: int = 256, augment: bool = False) 
 
 def _action_to_vec6(action: dict[str, Any]) -> list[float]:
     # [v_x (m/s), omega_z (rad/s), dm3, dm4, dm5, gripper (-1/0/+1)]
+    if 'steps' in action:
+        raise ValueError('Chunked rollout predictions are not executed expert actions')
     steps = list(action.get('arm_steps') or [0, 0, 0, 0, 0])[:5]
     steps += [0] * (5 - len(steps))
     v_x = float(action.get('v_x', 0.0)) if action.get('has_base') else 0.0
@@ -60,11 +76,13 @@ def _state_to_vec6(arm: dict[str, Any]) -> list[float]:
 class Z70EpisodeDataset(Dataset):
     """Loads EpisodeRecorder trajectories into SmolVLA (state, images, action_chunk) samples."""
 
-    def __init__(self, dataset_dir: str | Path, chunk_size: int = 50, only_success: bool = True, augment: bool = True):
+    def __init__(self, dataset_dir: str | Path, chunk_size: int = 50, only_success: bool = True, augment: bool = True, *, holdout_sources: tuple[str, ...] = ()):
         self.root = Path(dataset_dir)
         self.chunk_size = int(chunk_size)
         self.augment = bool(augment)
         self.samples: list[dict[str, Any]] = []
+        requested = set(holdout_sources)
+        self.excluded_episodes = dict.fromkeys(requested, 0)
         for ep_dir in sorted(self.root.glob('episode_*')):
             meta_path = ep_dir / 'meta.json'
             steps_path = ep_dir / 'steps.jsonl'
@@ -73,12 +91,28 @@ class Z70EpisodeDataset(Dataset):
             meta = json.loads(meta_path.read_text())
             if only_success and not meta.get('success'):
                 continue
+            if requested and meta.get('real'):
+                if not meta.get('source') or not meta.get('backend'):
+                    raise ValueError(f'Missing real demonstration identity in {meta_path}')
+                source = f"{meta['backend']}/{meta['source']}"
+                if source in requested:
+                    self.excluded_episodes[source] += 1
+                    continue
             rows = [json.loads(line) for line in steps_path.read_text().splitlines() if line.strip()]
             if not rows:
                 continue
             task = str(meta.get('task') or 'pick up the object')
             last_front: Path | None = None
             ep_actions = [_action_to_vec6(r['action']) for r in rows]
+            # Do not predict a future correction before its disturbance is visible.
+            threshold = {'base': 190, 'near': 240, 'overshoot': 240}.get(meta.get('recovery'))
+            split = len(rows)
+            if meta.get('ridge_setup'):
+                split = next((i for i, r in enumerate(rows)
+                              if r.get('outcome', {}).get('disturbance_before_action')), len(rows))
+            elif threshold is not None:
+                split = next((i for i, r in enumerate(rows)
+                              if r['obs']['arm']['joints_deg']['m3'] >= threshold), len(rows))
             for idx, row in enumerate(rows):
                 cams = (row.get('obs') or {}).get('cameras') or {}
                 f_rel = (cams.get('front') or {}).get('path')
@@ -91,8 +125,12 @@ class Z70EpisodeDataset(Dataset):
                     'state': _state_to_vec6((row.get('obs') or {}).get('arm') or {}),
                     'front_path': last_front,
                     'gripper_path': grip_path,
-                    'actions': ep_actions[idx:],
+                    'actions': ep_actions[idx:split if idx < split else len(rows)],
                 })
+
+        missing = sorted(k for k, count in self.excluded_episodes.items() if not count)
+        if missing:
+            raise ValueError(f'No eligible real episodes for holdout sources {missing}')
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -108,11 +146,38 @@ class Z70EpisodeDataset(Dataset):
             'observation.state': torch.tensor(s['state'], dtype=torch.float32),
             'observation.images.camera1': _load_rgb_tensor(s['front_path'], augment=self.augment),
             'observation.images.camera2': _load_rgb_tensor(s['gripper_path'], augment=self.augment),
-            'observation.images.camera3': torch.zeros(3, 256, 256, dtype=torch.float32),
+            'observation.images.camera3': _load_rgb_tensor(s['front_path'], augment=self.augment, crop_frac=FRONT_CROP_FRAC),
             'action': torch.tensor(seq, dtype=torch.float32),
             'action_is_pad': torch.tensor(is_pad, dtype=torch.bool),
             'task': s['task'],
         }
+
+
+def recovery_weight(sample: dict[str, Any]) -> float:
+    """Emphasize final adjustments with an open gripper and recovery moves."""
+    actions = sample['actions']
+    vx, omega, _, _, wrist, grip = actions[0]
+    if grip == 0 and any(a[5] < 0 for a in actions[1:4]):
+        return 2.5
+    if wrist < 0 or vx or omega:
+        return 2.0
+    return 1.0
+
+
+def compute_dataset_stats(ds: Z70EpisodeDataset, min_std: float = 0.05) -> dict[str, dict[str, torch.Tensor]]:
+    """Compute per-dimension Z70 mean/std for SmolVLA state & action normalization."""
+    states = torch.tensor([s['state'] for s in ds.samples], dtype=torch.float32)
+    actions = torch.tensor([s['actions'][0] for s in ds.samples], dtype=torch.float32)
+    return {
+        'observation.state': {
+            'mean': states.mean(dim=0),
+            'std': torch.clamp(states.std(dim=0, unbiased=False), min=min_std),
+        },
+        'action': {
+            'mean': actions.mean(dim=0),
+            'std': torch.clamp(actions.std(dim=0, unbiased=False), min=min_std),
+        },
+    }
 
 
 def train_smolvla(
@@ -125,17 +190,14 @@ def train_smolvla(
     lr: float = 1e-4,
     device: str = 'auto',
     augment: bool = True,
+    recovery_sampling: bool = False,
+    holdout_sources: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     if device == 'auto':
         device = 'mps' if torch.backends.mps.is_available() else 'cuda' if torch.cuda.is_available() else 'cpu'
 
     t0 = time.perf_counter()
     policy = SmolVLAPolicy.from_pretrained(base_model).to(device)
-    pre, post = make_pre_post_processors(
-        policy.config,
-        pretrained_path=base_model,
-        preprocessor_overrides={'device_processor': {'device': device}},
-    )
 
     for name, param in policy.named_parameters():
         trainable = any(k in name for k in ('lm_expert', 'action_', 'state_proj'))
@@ -144,10 +206,21 @@ def train_smolvla(
     n_trainable = sum(p.numel() for p in trainable_params)
     n_total = sum(p.numel() for p in policy.parameters())
 
-    ds = Z70EpisodeDataset(dataset_dir, chunk_size=policy.config.chunk_size, only_success=True, augment=augment)
+    ds = Z70EpisodeDataset(dataset_dir, chunk_size=policy.config.chunk_size, only_success=True, augment=augment,
+                           holdout_sources=holdout_sources)
     if len(ds) == 0:
         raise RuntimeError(f'No successful episodes found in {dataset_dir}')
-    loader = DataLoader(ds, batch_size=min(batch_size, len(ds)), shuffle=True, drop_last=False)
+    stats = compute_dataset_stats(ds)
+    pre, post = make_pre_post_processors(
+        policy.config,
+        dataset_stats=stats,
+        preprocessor_overrides={'device_processor': {'device': device}},
+    )
+    sampler = None
+    if recovery_sampling:
+        sampler = torch.utils.data.WeightedRandomSampler(
+            [recovery_weight(s) for s in ds.samples], len(ds), replacement=True)
+    loader = DataLoader(ds, batch_size=min(batch_size, len(ds)), shuffle=sampler is None, sampler=sampler)
 
     opt = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.1)
@@ -181,6 +254,7 @@ def train_smolvla(
     post.save_pretrained(out_path)
     elapsed = time.perf_counter() - t0
     return {
+        'excluded_episodes': ds.excluded_episodes,
         'dataset_samples': len(ds),
         'device': device,
         'trainable_params': n_trainable,
@@ -204,7 +278,14 @@ def main() -> None:
     parser.add_argument('--lr', type=float, default=1e-4)
     parser.add_argument('--device', default='auto')
     parser.add_argument('--no-augment', action='store_true')
+    parser.add_argument('--holdout-source', action='append', default=[], metavar='BACKEND/SOURCE',
+                        help='Exclude every copy of this real demonstration (repeatable)')
+    parser.add_argument('--recovery-sampling', action='store_true')
+    parser.add_argument('--seed', type=int)
     args = parser.parse_args()
+    if args.seed is not None:
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
     summary = train_smolvla(
         args.dataset,
         args.output,
@@ -214,6 +295,8 @@ def main() -> None:
         lr=args.lr,
         device=args.device,
         augment=not args.no_augment,
+        recovery_sampling=args.recovery_sampling,
+        holdout_sources=tuple(args.holdout_source),
     )
     print(json.dumps(summary, indent=2))
 
